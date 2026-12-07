@@ -268,7 +268,7 @@ cribl edge metrics <node> [-d <duration>] [--summary] [--table]   # also: cribl 
 ### Log scanning
 
 ```bash
-cribl edge errors [-f <fleet>] [-l <limit>] [-q <query>]
+cribl edge errors [-f <fleet>] [--all] [-l <limit>] [-q <query>]   # Edge nodes; --all adds Stream workers
 cribl edge heartbeats [-f <fleet>] [--threshold <seconds>] [--table]
 ```
 
@@ -445,7 +445,7 @@ cribl overview sources -g <group> [--table]
 cribl overview destinations -g <group> [--table]
 ```
 
-`overview summary` outputs a text summary of all groups, nodes, sources, and destinations. Use `--json` for machine-readable output.
+`overview summary` outputs a text summary of all groups, nodes, sources, and destinations. Use `--json` for machine-readable output. If a group's sources or destinations can't be fetched, a warning goes to stderr and the output is marked partial (`partial` / `partial_groups` in JSON); its counts are left out of the totals.
 
 ---
 
