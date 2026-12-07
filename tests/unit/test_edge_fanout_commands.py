@@ -150,3 +150,43 @@ def test_files_command_removed():
     result = CliRunner().invoke(cli, ["edge", "files", "/"])
     assert result.exit_code != 0
     assert "No such command" in result.output
+
+
+# ---------------------------------------------------------------------------
+# edge errors: Edge nodes by default, --all for Stream workers too
+# ---------------------------------------------------------------------------
+
+
+def _errors_run(*args, nodes_scanned=None):
+    scanned = nodes_scanned if nodes_scanned is not None else []
+
+    def _scan(client, nodes, limit, query):
+        scanned.extend(n["id"] for n in nodes)
+        return []
+
+    with patch("cribl_cli.commands.edge.get_client", return_value=_client()), \
+            patch("cribl_cli.commands.health.scan_errors", side_effect=_scan):
+        result = CliRunner().invoke(cli, ["edge", "errors", *args], catch_exceptions=False)
+    return result, scanned
+
+
+def test_errors_scans_edge_nodes_only_by_default():
+    result, scanned = _errors_run()
+    assert result.exit_code == 0
+    assert sorted(scanned) == ["edge-a", "edge-b"]  # not the hybrid/Stream worker
+
+
+def test_errors_fleet_filter_narrows_to_that_fleet():
+    _, scanned = _errors_run("-f", "pi")
+    assert scanned == ["edge-a"]
+
+
+def test_errors_all_includes_stream_workers():
+    _, scanned = _errors_run("--all")
+    assert sorted(scanned) == ["edge-a", "edge-b", "hybrid-1"]
+
+
+def test_errors_stream_group_without_all_hints_at_all_flag():
+    result, scanned = _errors_run("-f", "default")
+    assert scanned == []
+    assert "Use --all to include Stream workers" in result.stderr
