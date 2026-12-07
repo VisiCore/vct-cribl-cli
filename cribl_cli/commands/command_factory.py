@@ -16,9 +16,11 @@ from cribl_cli.utils.validation import merge_update, parse_json
 
 
 def _singular(name: str) -> str:
+    """Naive singular of a registry name, for help text ('licenses' -> 'license')."""
     if name.endswith("ies"):
         return name[:-3] + "y"
-    if name.endswith("ches") or name.endswith("shes") or name.endswith("ses"):
+    # Sibilant endings take "es" in the plural: processes, batches, boxes.
+    if name.endswith(("sses", "ches", "shes", "xes")):
         return name[:-2]
     if name.endswith("s"):
         return name[:-1]
