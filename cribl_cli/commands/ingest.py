@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json as _json
-import math
 import time
 from typing import Any
 
@@ -12,6 +11,7 @@ from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.metrics import query_metrics
 from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.errors import handle_error
+from cribl_cli.utils.units import format_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -31,11 +31,7 @@ def _format_count(n: float) -> str:
 
 def _format_bytes(n: float) -> str:
     """Human-friendly bytes."""
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(min(len(units) - 1, math.log(abs(n), 1024)))
-    return f"{n / (1024 ** i):.1f} {units[i]}"
+    return format_bytes(n, 1)
 
 
 def _pct_diff(a: float, b: float) -> str:

@@ -30,19 +30,12 @@ from cribl_cli.api.endpoints.edge_nodes import (
 )
 from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.errors import handle_error
+from cribl_cli.utils.units import format_bytes
 
 
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
-
-def format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(n > 0 and min(len(units) - 1, int(__import__("math").log(abs(n), 1024))))
-    return f"{n / (1024 ** i):.2f} {units[i]}"
-
 
 def format_uptime(seconds: int | float) -> str:
     s = int(seconds)

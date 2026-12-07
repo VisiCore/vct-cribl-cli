@@ -122,6 +122,8 @@ users
 - Node metrics history is short (Stream workers keep ~10 minutes). Anything that
   reports over a time window must say what it actually covered — use
   `metrics_coverage()` (`covered_minutes`, `partial_window`).
+- Byte sizes go through `utils/units.format_bytes` (binary: divides by 1024, labelled
+  KiB/MiB/GiB/TiB). Don't write a private formatter or label 1024-based values KB/MB/GB.
 - `--timeout` / `CRIBL_TIMEOUT` sets the per-request timeout (default 30s).
 - Config tests mock the filesystem to avoid touching real `~/.criblrc`.
 - `health check` lists unhealthy sources/destinations for a group (`-g`) or every

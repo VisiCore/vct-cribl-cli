@@ -122,7 +122,7 @@ def test_metadata_fans_out_across_all_edge_nodes():
 def test_logs_flattens_process_info():
     rows = _run(_client(), "logs", "-f", "pi")
     assert rows == [{
-        "hostname": "pi5-cribl", "path": "/opt/cribl/log/cribl.log", "size": "2.96 MB",
+        "hostname": "pi5-cribl", "path": "/opt/cribl/log/cribl.log", "size": "2.96 MiB",
         "mode": "-rw-r--r--", "owner": 1000, "mod_time": 1789417378.2, "processes": "cribl(1535)",
     }]
 

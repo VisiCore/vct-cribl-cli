@@ -27,6 +27,7 @@ from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.concurrency import map_concurrent
 from cribl_cli.utils.errors import handle_error
 from cribl_cli.utils.group_resolver import resolve_group
+from cribl_cli.utils.units import format_bytes as _format_bytes
 
 
 @click.group("health", help="Check health of sources, destinations, and system.")
@@ -428,13 +429,6 @@ def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhea
 # health report — comprehensive environment health snapshot
 # ---------------------------------------------------------------------------
 
-def _format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    import math
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(n > 0 and min(len(units) - 1, int(math.log(abs(n), 1024))))
-    return f"{n / (1024 ** i):.2f} {units[i]}"
 
 
 def _node_memory(client, wid: str, total_mem: int) -> tuple[int, int, float | None]:

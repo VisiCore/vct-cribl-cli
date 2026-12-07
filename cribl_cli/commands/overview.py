@@ -9,15 +9,6 @@ from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.errors import handle_error
 
 
-def _format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    import math
-    i = int(min(len(units) - 1, math.log(abs(n), 1024)))
-    return f"{n / (1024 ** i):.1f} {units[i]}"
-
-
 def _describe_error(err: Exception) -> str:
     """Short one-line reason for a failed fetch."""
     return (str(err) or type(err).__name__).splitlines()[0][:160]
