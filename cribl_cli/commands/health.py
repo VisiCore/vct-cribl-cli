@@ -34,6 +34,10 @@ def health_group():
     pass
 
 
+# Group types that are not Stream worker groups or Edge fleets.
+_NON_FLEET_TYPES = ("search", "outpost")
+
+
 def _check_items(client, url: str, label: str) -> list[dict]:
     resp = client.get(url)
     resp.raise_for_status()
@@ -716,8 +720,11 @@ def _format_text_report(report: dict) -> str:
     healthy = summary["healthy_nodes"]
     total = summary["total_nodes"]
     alert_count = summary["capacity_alerts"]
+    group_note = f"{summary['active_groups']} active, {summary['inactive_groups']} inactive"
+    if summary.get("ignored_groups"):
+        group_note += f", {summary['ignored_groups']} search/outpost without nodes"
     lines.append(
-        f"Summary: {summary['total_groups']} groups | "
+        f"Summary: {summary['total_groups']} groups ({group_note}) | "
         f"{total} nodes ({healthy} healthy) | "
         f"{alert_count} alert(s)"
     )
@@ -1011,11 +1018,15 @@ def health_report(group, as_json, skip_errors, error_limit):
         if not skip_errors:
             errors = _fetch_error_summary(client, nodes, error_limit)
 
-        # Compute active vs inactive group counts (exclude search/outpost defaults)
-        ignored_groups = {"default_search", "default_fleet", "default_outpost"}
+        # Active = has connected nodes. Inactive = has none. Search and outpost
+        # groups with no nodes are not a gap in Stream/Edge coverage (and exist
+        # by default), so they are counted separately; the three always add up
+        # to total_groups.
         node_groups = {n["group"] for n in nodes}
-        active_groups = [g for g in groups if g["id"] in node_groups and g["id"] not in ignored_groups]
-        inactive_groups = [g for g in groups if g["id"] not in node_groups and g["id"] not in ignored_groups]
+        active_groups = [g for g in groups if g["id"] in node_groups]
+        idle = [g for g in groups if g["id"] not in node_groups]
+        ignored_groups = [g for g in idle if g.get("type") in _NON_FLEET_TYPES]
+        inactive_groups = [g for g in idle if g.get("type") not in _NON_FLEET_TYPES]
 
         # 7. Leader node info
         leader_info = _fetch_leader_info(client)
@@ -1035,6 +1046,7 @@ def health_report(group, as_json, skip_errors, error_limit):
                 "total_groups": len(groups),
                 "active_groups": len(active_groups),
                 "inactive_groups": len(inactive_groups),
+                "ignored_groups": len(ignored_groups),
                 "total_nodes": len(nodes),
                 "healthy_nodes": healthy_nodes,
                 "unhealthy_sources": unhealthy_sources,

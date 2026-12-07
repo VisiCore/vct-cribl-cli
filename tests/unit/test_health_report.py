@@ -412,3 +412,36 @@ def test_cpu_custom_threshold(mock_get_client):
     result = runner.invoke(cli, ["health", "cpu", "--threshold", "20"], catch_exceptions=False)
     assert result.exit_code == 0
     assert "1 node(s) spiking" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Group counts / config status / IO summary regressions
+# ---------------------------------------------------------------------------
+
+_MIXED_GROUPS = {"items": [
+    {"id": "default", "type": "stream"},
+    {"id": "idle_stream", "type": "stream"},
+    {"id": "default_fleet", "type": "edge", "isFleet": True},
+    {"id": "default_search", "type": "search"},
+    {"id": "default_outpost", "type": "outpost"},
+]}
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_group_counts_add_up(mock_get_client):
+    """active + inactive + ignored == total; default_fleet is a real (inactive) fleet."""
+    mock_get_client.return_value = _build_mock_client(groups=_MIXED_GROUPS)
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    s = json.loads(result.output)["summary"]
+    assert s["total_groups"] == 5
+    assert s["active_groups"] == 1
+    assert s["inactive_groups"] == 2  # idle_stream + default_fleet
+    assert s["ignored_groups"] == 2  # idle search + outpost
+    assert s["active_groups"] + s["inactive_groups"] + s["ignored_groups"] == s["total_groups"]
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_text_shows_group_breakdown(mock_get_client):
+    mock_get_client.return_value = _build_mock_client(groups=_MIXED_GROUPS)
+    result = CliRunner().invoke(cli, ["health", "report", "--skip-errors"], catch_exceptions=False)
+    assert "5 groups (1 active, 2 inactive, 2 search/outpost without nodes)" in result.output
