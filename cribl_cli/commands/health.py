@@ -27,11 +27,16 @@ from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.concurrency import map_concurrent
 from cribl_cli.utils.errors import handle_error
 from cribl_cli.utils.group_resolver import resolve_group
+from cribl_cli.utils.units import format_bytes as _format_bytes
 
 
 @click.group("health", help="Check health of sources, destinations, and system.")
 def health_group():
     pass
+
+
+# Group types that are not Stream worker groups or Edge fleets.
+_NON_FLEET_TYPES = ("search", "outpost")
 
 
 def _check_items(client, url: str, label: str) -> list[dict]:
@@ -69,6 +74,18 @@ _NODE_DETAIL_MAX = 20
 def _health_of(item: dict) -> str:
     status = item.get("status")
     return status.get("health", "") if isinstance(status, dict) else ""
+
+
+def _effective_health(item: dict) -> str:
+    """An item's health for a group that has connected nodes.
+
+    The "Default" destination is only a pointer to another one and has no
+    status of its own; the UI counts it as healthy, so it is Green here too.
+    """
+    health = _health_of(item)
+    if not health and item.get("type") == "default":
+        return "Green"
+    return health
 
 
 _INIT_BOILERPLATE = (
@@ -188,11 +205,7 @@ def check_group(client, group: str, nodes: list[dict], *, node_detail: bool | No
             if item.get("disabled"):
                 counts["disabled"] += 1
                 continue
-            health = _health_of(item) if has_nodes else ""
-            if has_nodes and not health and item.get("type") == "default":
-                # The "Default" destination is only a pointer to another one and
-                # has no status of its own; the UI counts it as healthy.
-                health = "Green"
+            health = _effective_health(item) if has_nodes else ""
             if health == "Green":
                 counts["healthy"] += 1
             elif health == "Yellow":
@@ -416,13 +429,6 @@ def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhea
 # health report — comprehensive environment health snapshot
 # ---------------------------------------------------------------------------
 
-def _format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    import math
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(n > 0 and min(len(units) - 1, int(math.log(abs(n), 1024))))
-    return f"{n / (1024 ** i):.2f} {units[i]}"
 
 
 def _node_memory(client, wid: str, total_mem: int) -> tuple[int, int, float | None]:
@@ -716,8 +722,11 @@ def _format_text_report(report: dict) -> str:
     healthy = summary["healthy_nodes"]
     total = summary["total_nodes"]
     alert_count = summary["capacity_alerts"]
+    group_note = f"{summary['active_groups']} active, {summary['inactive_groups']} inactive"
+    if summary.get("ignored_groups"):
+        group_note += f", {summary['ignored_groups']} search/outpost without nodes"
     lines.append(
-        f"Summary: {summary['total_groups']} groups | "
+        f"Summary: {summary['total_groups']} groups ({group_note}) | "
         f"{total} nodes ({healthy} healthy) | "
         f"{alert_count} alert(s)"
     )
@@ -781,6 +790,22 @@ def _format_text_report(report: dict) -> str:
                 lines.append(f"      {where + ' — ' if where else ''}{item['message'][:110]}")
     else:
         lines.append("  All sources and destinations are healthy.")
+
+    # Uncommitted config
+    config_status = report.get("config_status") or []
+    lines.append("")
+    lines.append("--- Uncommitted Config " + "-" * 47)
+    if config_status:
+        for c in config_status:
+            if c.get("error"):
+                lines.append(f"  [{c['group']}] could not read version status: {c['error']}")
+            else:
+                lines.append(
+                    f"  [{c['group']}] {c['total_uncommitted']} file(s): {c['modified']} modified, "
+                    f"{c['not_added']} new, {c['created']} created, {c['deleted']} deleted"
+                )
+    else:
+        lines.append("  No uncommitted changes.")
 
     # Errors
     if "errors" in report:
@@ -900,8 +925,7 @@ def _fetch_io_summary(client, groups, node_groups) -> dict:
                         group_summary[kind]["disabled"] += 1
                         continue
                     group_summary[kind]["active"] += 1
-                    status = item.get("status", {})
-                    health = status.get("health", "") if isinstance(status, dict) else ""
+                    health = _effective_health(item)
                     if health == "Green":
                         group_summary[kind]["green"] += 1
                     elif health == "Red":
@@ -914,14 +938,17 @@ def _fetch_io_summary(client, groups, node_groups) -> dict:
     return summary
 
 
-def _fetch_config_status(client, groups, node_groups) -> list[dict]:
-    """Check for uncommitted config changes in active groups."""
+def _fetch_config_status(client, groups) -> list[dict]:
+    """Check for uncommitted config changes in every group.
+
+    Config lives on the leader, so a group with no connected nodes (an idle
+    group or fleet, or a search/outpost group) can still have pending changes.
+    A group whose status cannot be read is listed with an ``error`` rather than
+    skipped.
+    """
     results = []
     for g in groups:
         gid = g.get("id", "")
-        gtype = g.get("type", "")
-        if gtype in ("search", "outpost") or gid not in node_groups:
-            continue
         try:
             data = get_version_status(client, gid)
             if not isinstance(data, dict):
@@ -948,8 +975,8 @@ def _fetch_config_status(client, groups, node_groups) -> list[dict]:
                     "conflicted": len(conflicted),
                     "total_uncommitted": total,
                 })
-        except Exception:
-            continue
+        except Exception as e:  # noqa: BLE001 -- listed with the error, not fatal
+            results.append({"group": gid, "error": (str(e) or type(e).__name__).splitlines()[0][:160]})
     return results
 
 
@@ -1011,11 +1038,15 @@ def health_report(group, as_json, skip_errors, error_limit):
         if not skip_errors:
             errors = _fetch_error_summary(client, nodes, error_limit)
 
-        # Compute active vs inactive group counts (exclude search/outpost defaults)
-        ignored_groups = {"default_search", "default_fleet", "default_outpost"}
+        # Active = has connected nodes. Inactive = has none. Search and outpost
+        # groups with no nodes are not a gap in Stream/Edge coverage (and exist
+        # by default), so they are counted separately; the three always add up
+        # to total_groups.
         node_groups = {n["group"] for n in nodes}
-        active_groups = [g for g in groups if g["id"] in node_groups and g["id"] not in ignored_groups]
-        inactive_groups = [g for g in groups if g["id"] not in node_groups and g["id"] not in ignored_groups]
+        active_groups = [g for g in groups if g["id"] in node_groups]
+        idle = [g for g in groups if g["id"] not in node_groups]
+        ignored_groups = [g for g in idle if g.get("type") in _NON_FLEET_TYPES]
+        inactive_groups = [g for g in idle if g.get("type") not in _NON_FLEET_TYPES]
 
         # 7. Leader node info
         leader_info = _fetch_leader_info(client)
@@ -1026,8 +1057,8 @@ def health_report(group, as_json, skip_errors, error_limit):
         # 9. IO health summary for active groups
         io_summary = _fetch_io_summary(client, groups, node_groups)
 
-        # 10. Config drift detection for active groups
-        config_status = _fetch_config_status(client, groups, node_groups)
+        # 10. Config drift detection for every group
+        config_status = _fetch_config_status(client, groups)
 
         report = {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -1035,6 +1066,7 @@ def health_report(group, as_json, skip_errors, error_limit):
                 "total_groups": len(groups),
                 "active_groups": len(active_groups),
                 "inactive_groups": len(inactive_groups),
+                "ignored_groups": len(ignored_groups),
                 "total_nodes": len(nodes),
                 "healthy_nodes": healthy_nodes,
                 "unhealthy_sources": unhealthy_sources,
@@ -1067,18 +1099,30 @@ def health_report(group, as_json, skip_errors, error_limit):
 # health cpu — per-node CPU spike detection over a time window
 # ---------------------------------------------------------------------------
 
+def _span(mins: float) -> str:
+    return f"{mins / 60:.1f}h" if mins >= 120 else f"{mins:g}m"
+
+
 def _covered(r: dict) -> str:
     """Render how much of the requested window a node's samples cover."""
-    mins = r.get("covered_minutes") or 0
-    span = f"{mins / 60:.1f}h" if mins >= 120 else f"{mins:g}m"
+    span = _span(r.get("covered_minutes") or 0)
     return f"{span} (partial)" if r.get("partial_window") else span
+
+
+def _covered_range(rows: list[dict]) -> str:
+    """The span the analysed nodes really cover ("10m", or "10m-1.0h" if they differ)."""
+    mins = [r["covered_minutes"] for r in rows if r.get("covered_minutes")]
+    if not mins:
+        return "no data"
+    lo, hi = min(mins), max(mins)
+    return _span(lo) if lo == hi else f"{_span(lo)}-{_span(hi)}"
 
 
 @health_group.command("cpu", help="Show nodes with CPU spikes over a time window. Nodes keep limited "
                       "history (often ~10 min): check covered_minutes / COVERED for the span actually analysed. "
                       "For one node's CPU, memory, disk and load min/max/avg use `metrics node NODE --summary`.")
 @click.option("-g", "--group", default=None, help="Scope to a specific worker group.")
-@click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24).")
+@click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24). Nodes may keep less history; the report says what it covered.")
 @click.option("--threshold", default=80, type=int, help="CPU %% threshold to flag (default: 80).")
 @click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
@@ -1089,7 +1133,10 @@ def health_cpu(group, hours, threshold, as_json, use_table):
         nodes = _fetch_all_nodes(client, group, with_memory=False)
 
         if not nodes:
-            click.echo("No nodes found.")
+            if as_json:
+                click.echo("[]")  # keep stdout parseable
+            else:
+                click.echo("No nodes found.")
             return
 
         duration = hours * 3600
@@ -1164,14 +1211,32 @@ def health_cpu(group, hours, threshold, as_json, use_table):
         ok_nodes = [r for r in results if r["status"] == "ok"]
         problem_nodes = [r for r in results if r["status"] in ("error", "no_data")]
 
+        analysed = [r for r in results if r["status"] in ("ok", "spike")]
+        # What the figures really cover. A node that kept less history than
+        # asked for must not be reported as if it covered the whole window.
+        window = f"last {hours}h"
+        if partial:
+            window = f"requested last {hours}h, data covers only {_covered_range(analysed)}"
+
         lines: list[str] = []
-        lines.append(f"CPU Report — last {hours}h | threshold: {threshold}%")
+        lines.append(f"CPU Report — {window} | threshold: {threshold}%")
         lines.append("=" * 70)
         lines.append(
             f"  {len(spiking)} node(s) spiking | "
             f"{len(ok_nodes)} OK | "
             f"{len(problem_nodes)} no data/error"
         )
+        if partial:
+            lines.append(
+                f"  NOTE: PARTIAL WINDOW — {len(partial)} of {len(results)} node(s) returned less "
+                f"history than the {hours}h requested"
+            )
+            lines.append(
+                "  (see COVERED). Nodes keep a limited metrics history (Stream workers ~10 min), so"
+            )
+            lines.append(
+                f"  results describe only the span shown, not the full {hours}h."
+            )
 
         if spiking:
             lines.append("")
@@ -1192,7 +1257,8 @@ def health_cpu(group, hours, threshold, as_json, use_table):
                     lines.append(f"    spike times: {times_str}")
         else:
             lines.append("")
-            lines.append(f"  No nodes exceeded {threshold}% CPU in the last {hours}h.")
+            seen = f"in the {_covered_range(analysed)} of data returned" if partial else f"in the last {hours}h"
+            lines.append(f"  No nodes exceeded {threshold}% CPU {seen}.")
 
         if ok_nodes and not use_table:
             lines.append("")
@@ -1205,17 +1271,6 @@ def health_cpu(group, hours, threshold, as_json, use_table):
                 lines.append(
                     f"  {r['hostname']:<38} {r['group']:<18} {avg_s:>5} {max_s:>5}  {_covered(r)}"
                 )
-
-        if partial:
-            lines.append("")
-            lines.append(
-                f"  Note: {len(partial)} of {len(results)} node(s) returned less history than the "
-                f"{hours}h requested"
-            )
-            lines.append(
-                "  (see COVERED). Nodes keep a limited metrics history, so their figures"
-            )
-            lines.append("  cover only that shorter span.")
 
         if problem_nodes:
             lines.append("")

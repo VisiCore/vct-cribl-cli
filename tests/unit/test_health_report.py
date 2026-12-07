@@ -412,3 +412,149 @@ def test_cpu_custom_threshold(mock_get_client):
     result = runner.invoke(cli, ["health", "cpu", "--threshold", "20"], catch_exceptions=False)
     assert result.exit_code == 0
     assert "1 node(s) spiking" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Group counts / config status / IO summary regressions
+# ---------------------------------------------------------------------------
+
+_MIXED_GROUPS = {"items": [
+    {"id": "default", "type": "stream"},
+    {"id": "idle_stream", "type": "stream"},
+    {"id": "default_fleet", "type": "edge", "isFleet": True},
+    {"id": "default_search", "type": "search"},
+    {"id": "default_outpost", "type": "outpost"},
+]}
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_group_counts_add_up(mock_get_client):
+    """active + inactive + ignored == total; default_fleet is a real (inactive) fleet."""
+    mock_get_client.return_value = _build_mock_client(groups=_MIXED_GROUPS)
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    s = json.loads(result.output)["summary"]
+    assert s["total_groups"] == 5
+    assert s["active_groups"] == 1
+    assert s["inactive_groups"] == 2  # idle_stream + default_fleet
+    assert s["ignored_groups"] == 2  # idle search + outpost
+    assert s["active_groups"] + s["inactive_groups"] + s["ignored_groups"] == s["total_groups"]
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_text_shows_group_breakdown(mock_get_client):
+    mock_get_client.return_value = _build_mock_client(groups=_MIXED_GROUPS)
+    result = CliRunner().invoke(cli, ["health", "report", "--skip-errors"], catch_exceptions=False)
+    assert "5 groups (1 active, 2 inactive, 2 search/outpost without nodes)" in result.output
+
+
+def _with_version_status(client, by_group: dict, failing: tuple[str, ...] = ()):
+    """Wrap a mock client so /m/<group>/version/status answers per group."""
+    inner = client.get.side_effect
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/version/status"):
+            gid = url.split("/m/")[1].split("/")[0]
+            if gid in failing:
+                raise httpx.ConnectTimeout("timed out")
+            return _mock_response({"items": [by_group.get(gid, {})]})
+        return inner(url, **kwargs)
+
+    client.get = MagicMock(side_effect=fake_get)
+    return client
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_config_status_covers_groups_without_nodes(mock_get_client):
+    """Uncommitted config is reported for idle groups, fleets, search and outpost too."""
+    pending = {"modified": ["a.yml"], "not_added": ["b.yml", "c.yml"], "deleted": []}
+    client = _with_version_status(
+        _build_mock_client(groups=_MIXED_GROUPS),
+        {gid["id"]: pending for gid in _MIXED_GROUPS["items"]},
+    )
+    mock_get_client.return_value = client
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    status = json.loads(result.output)["config_status"]
+    assert [c["group"] for c in status] == [g["id"] for g in _MIXED_GROUPS["items"]]
+    assert all(c["total_uncommitted"] == 3 for c in status)
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_config_status_lists_failures_and_text_section(mock_get_client):
+    pending = {"modified": ["a.yml"]}
+    client = _with_version_status(
+        _build_mock_client(groups=_MIXED_GROUPS), {"default": pending}, failing=("idle_stream",)
+    )
+    mock_get_client.return_value = client
+    result = CliRunner().invoke(cli, ["health", "report", "--skip-errors"], catch_exceptions=False)
+    assert "--- Uncommitted Config" in result.output
+    assert "[default] 1 file(s): 1 modified" in result.output
+    assert "[idle_stream] could not read version status: timed out" in result.output
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_io_summary_counts_default_destination_as_healthy(mock_get_client):
+    """The 'Default' destination has no status of its own; io_summary treats it as Green like check does."""
+    outputs = {"items": [
+        {"id": "default", "type": "default", "status": {}},
+        {"id": "dst1", "type": "splunk_hec", "status": {"health": "Green"}},
+        {"id": "bad", "type": "splunk", "status": {"health": "Red"}},
+    ]}
+    mock_get_client.return_value = _build_mock_client(outputs=outputs)
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    dests = json.loads(result.output)["io_summary"]["default"]["destinations"]
+    assert dests["active"] == 3
+    assert dests["green"] == 2
+    assert dests["red"] == 1
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_json_with_no_nodes_emits_empty_list(mock_get_client):
+    """--json must stay parseable when there are no nodes."""
+    empty = {"items": []}
+    mock_get_client.return_value = _build_mock_client(workers_edge=empty, workers_all=empty)
+    result = CliRunner().invoke(cli, ["health", "cpu", "--json"], catch_exceptions=False)
+    assert result.exit_code == 0
+    assert json.loads(result.output) == []
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_text_with_no_nodes_says_so(mock_get_client):
+    empty = {"items": []}
+    mock_get_client.return_value = _build_mock_client(workers_edge=empty, workers_all=empty)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    assert "No nodes found." in result.output
+
+
+def _metric_point(epoch, cpu):
+    return {
+        "_time": [{"val": epoch}],
+        "system.cpu_perc": [{"val": cpu}],
+        "system.free_mem": [{"val": 6000000000}],
+        "system.total_mem": [{"val": 8000000000}],
+        "system.disk_used": [{"val": 10000000000}],
+        "system.total_disk": [{"val": 50000000000}],
+        "system.load_avg": [{"val": 0.5}],
+    }
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_partial_window_is_stated_in_header_and_top_notice(mock_get_client):
+    """A 24h request answered with minutes of data must not be headlined as 24h."""
+    points = {"results": {"metrics": [_metric_point(1774288000 + i * 60, 10.0) for i in range(10)]}}
+    mock_get_client.return_value = _build_cpu_mock_client(points)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    lines = result.output.splitlines()
+    assert lines[0] == "CPU Report — requested last 24h, data covers only 10m | threshold: 80%"
+    assert any("PARTIAL WINDOW" in line for line in lines[:6])  # notice sits at the top
+    assert "No nodes exceeded 80% CPU in the 10m of data returned." in result.output
+    assert "in the last 24h" not in result.output
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_full_window_keeps_plain_header(mock_get_client):
+    points = {"results": {"metrics": [_metric_point(1774288000 + i * 3600, 10.0) for i in range(25)]}}
+    mock_get_client.return_value = _build_cpu_mock_client(points)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    assert result.output.splitlines()[0] == "CPU Report — last 24h | threshold: 80%"
+    assert "PARTIAL WINDOW" not in result.output
+    assert "No nodes exceeded 80% CPU in the last 24h." in result.output
