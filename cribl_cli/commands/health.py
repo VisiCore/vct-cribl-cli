@@ -75,6 +75,18 @@ def _health_of(item: dict) -> str:
     return status.get("health", "") if isinstance(status, dict) else ""
 
 
+def _effective_health(item: dict) -> str:
+    """An item's health for a group that has connected nodes.
+
+    The "Default" destination is only a pointer to another one and has no
+    status of its own; the UI counts it as healthy, so it is Green here too.
+    """
+    health = _health_of(item)
+    if not health and item.get("type") == "default":
+        return "Green"
+    return health
+
+
 _INIT_BOILERPLATE = (
     ", please check your configuration, or ensure that your Worker is on the same version as the Leader"
 )
@@ -192,11 +204,7 @@ def check_group(client, group: str, nodes: list[dict], *, node_detail: bool | No
             if item.get("disabled"):
                 counts["disabled"] += 1
                 continue
-            health = _health_of(item) if has_nodes else ""
-            if has_nodes and not health and item.get("type") == "default":
-                # The "Default" destination is only a pointer to another one and
-                # has no status of its own; the UI counts it as healthy.
-                health = "Green"
+            health = _effective_health(item) if has_nodes else ""
             if health == "Green":
                 counts["healthy"] += 1
             elif health == "Yellow":
@@ -923,8 +931,7 @@ def _fetch_io_summary(client, groups, node_groups) -> dict:
                         group_summary[kind]["disabled"] += 1
                         continue
                     group_summary[kind]["active"] += 1
-                    status = item.get("status", {})
-                    health = status.get("health", "") if isinstance(status, dict) else ""
+                    health = _effective_health(item)
                     if health == "Green":
                         group_summary[kind]["green"] += 1
                     elif health == "Red":

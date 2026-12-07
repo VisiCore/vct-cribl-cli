@@ -489,3 +489,19 @@ def test_report_config_status_lists_failures_and_text_section(mock_get_client):
     assert "--- Uncommitted Config" in result.output
     assert "[default] 1 file(s): 1 modified" in result.output
     assert "[idle_stream] could not read version status: timed out" in result.output
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_io_summary_counts_default_destination_as_healthy(mock_get_client):
+    """The 'Default' destination has no status of its own; io_summary treats it as Green like check does."""
+    outputs = {"items": [
+        {"id": "default", "type": "default", "status": {}},
+        {"id": "dst1", "type": "splunk_hec", "status": {"health": "Green"}},
+        {"id": "bad", "type": "splunk", "status": {"health": "Red"}},
+    ]}
+    mock_get_client.return_value = _build_mock_client(outputs=outputs)
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    dests = json.loads(result.output)["io_summary"]["default"]["destinations"]
+    assert dests["active"] == 3
+    assert dests["green"] == 2
+    assert dests["red"] == 1
