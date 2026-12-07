@@ -1099,18 +1099,30 @@ def health_report(group, as_json, skip_errors, error_limit):
 # health cpu — per-node CPU spike detection over a time window
 # ---------------------------------------------------------------------------
 
+def _span(mins: float) -> str:
+    return f"{mins / 60:.1f}h" if mins >= 120 else f"{mins:g}m"
+
+
 def _covered(r: dict) -> str:
     """Render how much of the requested window a node's samples cover."""
-    mins = r.get("covered_minutes") or 0
-    span = f"{mins / 60:.1f}h" if mins >= 120 else f"{mins:g}m"
+    span = _span(r.get("covered_minutes") or 0)
     return f"{span} (partial)" if r.get("partial_window") else span
+
+
+def _covered_range(rows: list[dict]) -> str:
+    """The span the analysed nodes really cover ("10m", or "10m-1.0h" if they differ)."""
+    mins = [r["covered_minutes"] for r in rows if r.get("covered_minutes")]
+    if not mins:
+        return "no data"
+    lo, hi = min(mins), max(mins)
+    return _span(lo) if lo == hi else f"{_span(lo)}-{_span(hi)}"
 
 
 @health_group.command("cpu", help="Show nodes with CPU spikes over a time window. Nodes keep limited "
                       "history (often ~10 min): check covered_minutes / COVERED for the span actually analysed. "
                       "For one node's CPU, memory, disk and load min/max/avg use `metrics node NODE --summary`.")
 @click.option("-g", "--group", default=None, help="Scope to a specific worker group.")
-@click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24).")
+@click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24). Nodes may keep less history; the report says what it covered.")
 @click.option("--threshold", default=80, type=int, help="CPU %% threshold to flag (default: 80).")
 @click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
@@ -1199,14 +1211,32 @@ def health_cpu(group, hours, threshold, as_json, use_table):
         ok_nodes = [r for r in results if r["status"] == "ok"]
         problem_nodes = [r for r in results if r["status"] in ("error", "no_data")]
 
+        analysed = [r for r in results if r["status"] in ("ok", "spike")]
+        # What the figures really cover. A node that kept less history than
+        # asked for must not be reported as if it covered the whole window.
+        window = f"last {hours}h"
+        if partial:
+            window = f"requested last {hours}h, data covers only {_covered_range(analysed)}"
+
         lines: list[str] = []
-        lines.append(f"CPU Report — last {hours}h | threshold: {threshold}%")
+        lines.append(f"CPU Report — {window} | threshold: {threshold}%")
         lines.append("=" * 70)
         lines.append(
             f"  {len(spiking)} node(s) spiking | "
             f"{len(ok_nodes)} OK | "
             f"{len(problem_nodes)} no data/error"
         )
+        if partial:
+            lines.append(
+                f"  NOTE: PARTIAL WINDOW — {len(partial)} of {len(results)} node(s) returned less "
+                f"history than the {hours}h requested"
+            )
+            lines.append(
+                "  (see COVERED). Nodes keep a limited metrics history (Stream workers ~10 min), so"
+            )
+            lines.append(
+                f"  results describe only the span shown, not the full {hours}h."
+            )
 
         if spiking:
             lines.append("")
@@ -1227,7 +1257,8 @@ def health_cpu(group, hours, threshold, as_json, use_table):
                     lines.append(f"    spike times: {times_str}")
         else:
             lines.append("")
-            lines.append(f"  No nodes exceeded {threshold}% CPU in the last {hours}h.")
+            seen = f"in the {_covered_range(analysed)} of data returned" if partial else f"in the last {hours}h"
+            lines.append(f"  No nodes exceeded {threshold}% CPU {seen}.")
 
         if ok_nodes and not use_table:
             lines.append("")
@@ -1240,17 +1271,6 @@ def health_cpu(group, hours, threshold, as_json, use_table):
                 lines.append(
                     f"  {r['hostname']:<38} {r['group']:<18} {avg_s:>5} {max_s:>5}  {_covered(r)}"
                 )
-
-        if partial:
-            lines.append("")
-            lines.append(
-                f"  Note: {len(partial)} of {len(results)} node(s) returned less history than the "
-                f"{hours}h requested"
-            )
-            lines.append(
-                "  (see COVERED). Nodes keep a limited metrics history, so their figures"
-            )
-            lines.append("  cover only that shorter span.")
 
         if problem_nodes:
             lines.append("")

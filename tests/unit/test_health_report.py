@@ -523,3 +523,38 @@ def test_cpu_text_with_no_nodes_says_so(mock_get_client):
     mock_get_client.return_value = _build_mock_client(workers_edge=empty, workers_all=empty)
     result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
     assert "No nodes found." in result.output
+
+
+def _metric_point(epoch, cpu):
+    return {
+        "_time": [{"val": epoch}],
+        "system.cpu_perc": [{"val": cpu}],
+        "system.free_mem": [{"val": 6000000000}],
+        "system.total_mem": [{"val": 8000000000}],
+        "system.disk_used": [{"val": 10000000000}],
+        "system.total_disk": [{"val": 50000000000}],
+        "system.load_avg": [{"val": 0.5}],
+    }
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_partial_window_is_stated_in_header_and_top_notice(mock_get_client):
+    """A 24h request answered with minutes of data must not be headlined as 24h."""
+    points = {"results": {"metrics": [_metric_point(1774288000 + i * 60, 10.0) for i in range(10)]}}
+    mock_get_client.return_value = _build_cpu_mock_client(points)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    lines = result.output.splitlines()
+    assert lines[0] == "CPU Report — requested last 24h, data covers only 10m | threshold: 80%"
+    assert any("PARTIAL WINDOW" in line for line in lines[:6])  # notice sits at the top
+    assert "No nodes exceeded 80% CPU in the 10m of data returned." in result.output
+    assert "in the last 24h" not in result.output
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_full_window_keeps_plain_header(mock_get_client):
+    points = {"results": {"metrics": [_metric_point(1774288000 + i * 3600, 10.0) for i in range(25)]}}
+    mock_get_client.return_value = _build_cpu_mock_client(points)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    assert result.output.splitlines()[0] == "CPU Report — last 24h | threshold: 80%"
+    assert "PARTIAL WINDOW" not in result.output
+    assert "No nodes exceeded 80% CPU in the last 24h." in result.output
