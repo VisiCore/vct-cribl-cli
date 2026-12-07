@@ -445,3 +445,47 @@ def test_report_text_shows_group_breakdown(mock_get_client):
     mock_get_client.return_value = _build_mock_client(groups=_MIXED_GROUPS)
     result = CliRunner().invoke(cli, ["health", "report", "--skip-errors"], catch_exceptions=False)
     assert "5 groups (1 active, 2 inactive, 2 search/outpost without nodes)" in result.output
+
+
+def _with_version_status(client, by_group: dict, failing: tuple[str, ...] = ()):
+    """Wrap a mock client so /m/<group>/version/status answers per group."""
+    inner = client.get.side_effect
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/version/status"):
+            gid = url.split("/m/")[1].split("/")[0]
+            if gid in failing:
+                raise httpx.ConnectTimeout("timed out")
+            return _mock_response({"items": [by_group.get(gid, {})]})
+        return inner(url, **kwargs)
+
+    client.get = MagicMock(side_effect=fake_get)
+    return client
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_config_status_covers_groups_without_nodes(mock_get_client):
+    """Uncommitted config is reported for idle groups, fleets, search and outpost too."""
+    pending = {"modified": ["a.yml"], "not_added": ["b.yml", "c.yml"], "deleted": []}
+    client = _with_version_status(
+        _build_mock_client(groups=_MIXED_GROUPS),
+        {gid["id"]: pending for gid in _MIXED_GROUPS["items"]},
+    )
+    mock_get_client.return_value = client
+    result = CliRunner().invoke(cli, ["health", "report", "--json", "--skip-errors"], catch_exceptions=False)
+    status = json.loads(result.output)["config_status"]
+    assert [c["group"] for c in status] == [g["id"] for g in _MIXED_GROUPS["items"]]
+    assert all(c["total_uncommitted"] == 3 for c in status)
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_report_config_status_lists_failures_and_text_section(mock_get_client):
+    pending = {"modified": ["a.yml"]}
+    client = _with_version_status(
+        _build_mock_client(groups=_MIXED_GROUPS), {"default": pending}, failing=("idle_stream",)
+    )
+    mock_get_client.return_value = client
+    result = CliRunner().invoke(cli, ["health", "report", "--skip-errors"], catch_exceptions=False)
+    assert "--- Uncommitted Config" in result.output
+    assert "[default] 1 file(s): 1 modified" in result.output
+    assert "[idle_stream] could not read version status: timed out" in result.output

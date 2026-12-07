@@ -789,6 +789,22 @@ def _format_text_report(report: dict) -> str:
     else:
         lines.append("  All sources and destinations are healthy.")
 
+    # Uncommitted config
+    config_status = report.get("config_status") or []
+    lines.append("")
+    lines.append("--- Uncommitted Config " + "-" * 47)
+    if config_status:
+        for c in config_status:
+            if c.get("error"):
+                lines.append(f"  [{c['group']}] could not read version status: {c['error']}")
+            else:
+                lines.append(
+                    f"  [{c['group']}] {c['total_uncommitted']} file(s): {c['modified']} modified, "
+                    f"{c['not_added']} new, {c['created']} created, {c['deleted']} deleted"
+                )
+    else:
+        lines.append("  No uncommitted changes.")
+
     # Errors
     if "errors" in report:
         errors = report["errors"]
@@ -921,14 +937,17 @@ def _fetch_io_summary(client, groups, node_groups) -> dict:
     return summary
 
 
-def _fetch_config_status(client, groups, node_groups) -> list[dict]:
-    """Check for uncommitted config changes in active groups."""
+def _fetch_config_status(client, groups) -> list[dict]:
+    """Check for uncommitted config changes in every group.
+
+    Config lives on the leader, so a group with no connected nodes (an idle
+    group or fleet, or a search/outpost group) can still have pending changes.
+    A group whose status cannot be read is listed with an ``error`` rather than
+    skipped.
+    """
     results = []
     for g in groups:
         gid = g.get("id", "")
-        gtype = g.get("type", "")
-        if gtype in ("search", "outpost") or gid not in node_groups:
-            continue
         try:
             data = get_version_status(client, gid)
             if not isinstance(data, dict):
@@ -955,8 +974,8 @@ def _fetch_config_status(client, groups, node_groups) -> list[dict]:
                     "conflicted": len(conflicted),
                     "total_uncommitted": total,
                 })
-        except Exception:
-            continue
+        except Exception as e:  # noqa: BLE001 -- listed with the error, not fatal
+            results.append({"group": gid, "error": (str(e) or type(e).__name__).splitlines()[0][:160]})
     return results
 
 
@@ -1037,8 +1056,8 @@ def health_report(group, as_json, skip_errors, error_limit):
         # 9. IO health summary for active groups
         io_summary = _fetch_io_summary(client, groups, node_groups)
 
-        # 10. Config drift detection for active groups
-        config_status = _fetch_config_status(client, groups, node_groups)
+        # 10. Config drift detection for every group
+        config_status = _fetch_config_status(client, groups)
 
         report = {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
