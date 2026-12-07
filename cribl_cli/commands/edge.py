@@ -640,6 +640,7 @@ def edge_errors(fleet, include_all, limit, query, use_table):
         nodes = list_all_nodes(client, fleet) if include_all else list_edge_nodes(client, fleet)
 
         if not nodes:
+            click.echo(format_output([], table=use_table))
             hint = "" if include_all else " Use --all to include Stream workers."
             click.echo(f"No nodes found.{hint}", err=True)
             return
@@ -650,6 +651,7 @@ def edge_errors(fleet, include_all, limit, query, use_table):
         all_errors = scan_errors(client, nodes, limit, query)
 
         if not all_errors:
+            click.echo(format_output([], table=use_table))
             click.echo(f"No errors found across {len(nodes)} node(s).", err=True)
             return
 

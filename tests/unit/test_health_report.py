@@ -505,3 +505,21 @@ def test_report_io_summary_counts_default_destination_as_healthy(mock_get_client
     assert dests["active"] == 3
     assert dests["green"] == 2
     assert dests["red"] == 1
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_json_with_no_nodes_emits_empty_list(mock_get_client):
+    """--json must stay parseable when there are no nodes."""
+    empty = {"items": []}
+    mock_get_client.return_value = _build_mock_client(workers_edge=empty, workers_all=empty)
+    result = CliRunner().invoke(cli, ["health", "cpu", "--json"], catch_exceptions=False)
+    assert result.exit_code == 0
+    assert json.loads(result.output) == []
+
+
+@patch("cribl_cli.commands.health.get_client")
+def test_cpu_text_with_no_nodes_says_so(mock_get_client):
+    empty = {"items": []}
+    mock_get_client.return_value = _build_mock_client(workers_edge=empty, workers_all=empty)
+    result = CliRunner().invoke(cli, ["health", "cpu"], catch_exceptions=False)
+    assert "No nodes found." in result.output

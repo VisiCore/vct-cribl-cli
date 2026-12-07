@@ -1127,7 +1127,10 @@ def health_cpu(group, hours, threshold, as_json, use_table):
         nodes = _fetch_all_nodes(client, group, with_memory=False)
 
         if not nodes:
-            click.echo("No nodes found.")
+            if as_json:
+                click.echo("[]")  # keep stdout parseable
+            else:
+                click.echo("No nodes found.")
             return
 
         duration = hours * 3600

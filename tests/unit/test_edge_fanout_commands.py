@@ -190,3 +190,24 @@ def test_errors_stream_group_without_all_hints_at_all_flag():
     result, scanned = _errors_run("-f", "default")
     assert scanned == []
     assert "Use --all to include Stream workers" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Empty results still put valid JSON on stdout
+# ---------------------------------------------------------------------------
+
+
+def test_errors_no_nodes_emits_empty_json_list_on_stdout():
+    client = _client()
+    with patch("cribl_cli.commands.edge.get_client", return_value=client):
+        result = CliRunner().invoke(cli, ["edge", "errors", "-f", "no-such-fleet"], catch_exceptions=False)
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == []
+    assert "No nodes found" in result.stderr
+
+
+def test_errors_no_errors_emits_empty_json_list_on_stdout():
+    result, _ = _errors_run("-f", "pi")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == []
+    assert "No errors found across 1 node(s)" in result.stderr
