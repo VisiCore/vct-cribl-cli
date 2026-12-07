@@ -307,7 +307,7 @@ cribl jobs list-configs -g <group> [--table]
 Version control and deployment. The `deploy` subcommand pushes config to live workers.
 
 ```bash
-cribl version info -g <group>
+cribl version info -g <group>          # commit history (git log), newest first
 cribl version status -g <group>
 cribl version diff -g <group>
 cribl version commit -m "message" -g <group>

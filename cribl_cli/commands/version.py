@@ -27,11 +27,17 @@ def version_group():
     pass
 
 
-@version_group.command("info")
+@version_group.command("info", help="List a group's config commit history (git log, newest first).")
 @click.option("-g", "--group", default=None, help="Worker group.")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def version_info(group, use_table):
-    """Get version control info for a worker group."""
+    """List the config commit history of a worker group or fleet.
+
+    This is the leader's git log for the group (hash, date, message, author),
+    not a version number. Uncommitted changes are in `version status` / `diff`;
+    the config version a group is deployed at is
+    `cribl api GET /master/groups/<group>/configVersion`.
+    """
     try:
         client = get_client()
         g = resolve_group(client, group)

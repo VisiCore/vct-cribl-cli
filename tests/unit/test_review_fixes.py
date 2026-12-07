@@ -1127,3 +1127,10 @@ def test_metrics_get_uses_documented_parameter_names():
 def test_node_metrics_is_reachable_under_metrics():
     result = _invoke(["metrics", "node", "--help"])
     assert result.exit_code == 0 and "--summary" in result.output
+
+
+def test_version_info_help_describes_commit_history():
+    result = _invoke(["version", "info", "--help"])
+    assert result.exit_code == 0
+    assert "commit history" in result.output
+    assert "git log" in result.output
