@@ -18,6 +18,10 @@ _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # POSTs that only read: sent under --dry-run like any GET.
 _READ_ONLY_POST_PATHS = ("/api/v1/system/metrics/query",)
 _RETRY_STATUS_CODES = frozenset({502, 503, 504})
+_RATE_LIMITED = 429
+# The longest a rate-limited request waits before it is tried again. A server
+# that asks for more gets its 429 reported instead: better said than a hang.
+_RETRY_AFTER_MAX = 10  # seconds
 _MAX_RETRIES = 3
 DEFAULT_TIMEOUT = 30.0  # seconds per request; override with --timeout / CRIBL_TIMEOUT
 _BACKOFF_BASE = 1  # seconds
@@ -27,21 +31,50 @@ _mgmt_client: httpx.Client | None = None
 _config_error: str | None = None
 
 
+def _is_read(request: httpx.Request) -> bool:
+    return request.method in _READ_METHODS or (
+        request.method == "POST" and request.url.path in _READ_ONLY_POST_PATHS
+    )
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    """Seconds to wait before trying again: exponential, or what a 429 asks for."""
+    delay: float = _BACKOFF_BASE * (2 ** attempt)
+    if response.status_code == _RATE_LIMITED:
+        try:
+            asked = float(response.headers.get("retry-after", ""))
+        except (TypeError, ValueError):
+            asked = 0.0  # no header, or a date: fall back to the backoff
+        delay = min(max(delay, asked), _RETRY_AFTER_MAX)
+    return delay
+
+
 class RetryTransport(httpx.BaseTransport):
-    """Transport that retries idempotent requests on 502/503/504 with exponential backoff."""
+    """Transport that retries with exponential backoff.
+
+    Idempotent requests are retried on 502/503/504. A 429 (rate limited) is
+    retried for idempotent requests and for reads sent as POST (the metric
+    query): commands that read many groups or nodes at once would otherwise
+    report part of a deployment as unreadable.
+    """
 
     def __init__(self, transport: httpx.BaseTransport) -> None:
         self._transport = transport
 
+    @staticmethod
+    def _retryable(request: httpx.Request, response: httpx.Response) -> bool:
+        idempotent = request.method in _IDEMPOTENT_METHODS
+        if response.status_code == _RATE_LIMITED:
+            return idempotent or _is_read(request)
+        return idempotent and response.status_code in _RETRY_STATUS_CODES
+
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         response = self._transport.handle_request(request)
-        if request.method not in _IDEMPOTENT_METHODS:
-            return response
-
         for attempt in range(_MAX_RETRIES):
-            if response.status_code not in _RETRY_STATUS_CODES:
+            if not self._retryable(request, response):
                 return response
-            delay = _BACKOFF_BASE * (2 ** attempt)
+            delay = _retry_delay(response, attempt)
+            response.close()  # give the connection back before waiting
             time.sleep(delay)
             response = self._transport.handle_request(request)
 
@@ -75,9 +108,7 @@ class DryRunTransport(httpx.BaseTransport):
         self._transport = transport
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.method in _READ_METHODS or (
-            request.method == "POST" and request.url.path in _READ_ONLY_POST_PATHS
-        ):
+        if _is_read(request):
             sys.stderr.write(f"dry-run: {request.method} {request.url} (read, sent)\n")
             return self._transport.handle_request(request)
 
