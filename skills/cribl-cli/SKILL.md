@@ -144,7 +144,8 @@ cribl health check -g <group>
   `"not_deployed": true` means the deploy did not happen; `nodes_out_of_sync`
   lists nodes still running the old version (give them a minute, then look
   again). `null` in a field, with `errors`, means that part could not be read:
-  it is unknown, not clean.
+  it is unknown, not clean. A group with no nodes has `"not_deployed": null`
+  without `errors`: there is nothing to deploy to.
 - **Routes:** `cribl routes create` inserts the new route before the catch-all.
   Never rebuild or replace the route table yourself.
 - **Test a pipeline before deploying it:** `cribl preview run @preview.json -g

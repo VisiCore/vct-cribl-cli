@@ -985,3 +985,10 @@ def test_an_unreadable_rc_is_a_json_error_not_a_traceback(args):
 
     assert result.exit_code == 1 and not isinstance(result.exception, PermissionError)
     assert "Permission denied" in json.loads(result.stderr)["error"]
+
+
+def test_version_info_help_describes_commit_history():
+    result = _invoke(["version", "info", "--help"])
+    assert result.exit_code == 0
+    assert "commit history" in result.output
+    assert "git log" in result.output

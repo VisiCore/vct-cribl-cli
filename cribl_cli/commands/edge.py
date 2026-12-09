@@ -30,19 +30,12 @@ from cribl_cli.api.endpoints.edge_nodes import (
 )
 from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.errors import handle_error
+from cribl_cli.utils.units import format_bytes
 
 
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
-
-def format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(n > 0 and min(len(units) - 1, int(__import__("math").log(abs(n), 1024))))
-    return f"{n / (1024 ** i):.2f} {units[i]}"
-
 
 def format_uptime(seconds: int | float) -> str:
     s = int(seconds)
@@ -620,22 +613,29 @@ def edge_file_search(node, path, query, limit, offset, raw, use_table):
         handle_error(e)
 
 
-@edge_group.command("errors", help="Scan internal logs for errors across all nodes.")
-@click.option("-f", "--fleet", default=None, help="Fleet/group name to filter by.")
+@edge_group.command("errors", help="Scan internal logs for errors on Edge nodes (--all: Stream workers too).")
+@click.option("-f", "--fleet", default=None, help="Fleet to scan (with --all: any group, Stream groups included).")
+@click.option("--all", "include_all", is_flag=True,
+              help="Scan every connected node, Stream workers included, not just Edge nodes.")
 @click.option("-l", "--limit", default=20, type=int, help="Max error lines per node.")
 @click.option("-q", "--query", default=None, help="Filter query (default: error).")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
-def edge_errors(fleet, limit, query, use_table):
-    """Check all nodes for errors in their internal Cribl logs.
+def edge_errors(fleet, include_all, limit, query, use_table):
+    """Check Edge nodes for errors in their internal Cribl logs.
 
-    Scans cribl.log on each node for error-level messages.
+    Scans cribl.log on each Edge node (narrow to one fleet with -f) for
+    error-level messages. Pass --all to scan Stream workers as well; use
+    `health report` for an environment-wide view. Prints a JSON list, `[]` when
+    there are no nodes or no errors; notes go to stderr.
     """
     try:
         client = get_client()
-        nodes = list_all_nodes(client, fleet)
+        nodes = list_all_nodes(client, fleet) if include_all else list_edge_nodes(client, fleet)
 
         if not nodes:
-            click.echo("No nodes found.", err=True)
+            click.echo(format_output([], table=use_table))
+            hint = "" if include_all else " Use --all to include Stream workers."
+            click.echo(f"No nodes found.{hint}", err=True)
             return
 
         # Imported here: commands.health imports this package's endpoints too.
@@ -644,6 +644,7 @@ def edge_errors(fleet, limit, query, use_table):
         all_errors = scan_errors(client, nodes, limit, query)
 
         if not all_errors:
+            click.echo(format_output([], table=use_table))
             click.echo(f"No errors found across {len(nodes)} node(s).", err=True)
             return
 

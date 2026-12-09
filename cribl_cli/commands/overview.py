@@ -11,13 +11,9 @@ from cribl_cli.utils.errors import DryRunAbort, handle_error
 from cribl_cli.utils.io_health import fetch_metric_health, match_levels
 
 
-def _format_bytes(n: int | float) -> str:
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    import math
-    i = int(min(len(units) - 1, math.log(abs(n), 1024)))
-    return f"{n / (1024 ** i):.1f} {units[i]}"
+def _describe_error(err: Exception) -> str:
+    """Short one-line reason for a failed fetch."""
+    return (str(err) or type(err).__name__).splitlines()[0][:160]
 
 
 def _count_by_type(items: list[dict], type_key: str = "type", disabled_key: str = "disabled") -> dict:
@@ -142,17 +138,22 @@ def overview_summary(as_text, as_json):
             resp.raise_for_status()
             return resp.json().get("items", [])
 
-        listed: dict[tuple[str, str], list[dict] | None] = {}  # None: could not be read
+        listed: dict[tuple[str, str], list[dict]] = {}
+        failed: dict[tuple[str, str], Exception] = {}
         for task, items, err in map_concurrent(read, [
             (g.get("id", "?"), kind) for g in groups if g.get("type", "stream") not in ("search", "outpost")
             for kind in ("inputs", "outputs")
         ]):
-            listed[task] = items if err is None else None
+            if err is None:
+                listed[task] = items
+            else:
+                failed[task] = err
 
         # Build per-group detail
         group_details = []
         total_sources = 0
         total_dests = 0
+        partial_groups: list[str] = []
         for g in groups:
             gid = g.get("id", "?")
             gtype = g.get("type", "stream")
@@ -163,23 +164,33 @@ def overview_summary(as_text, as_json):
             # Count nodes in this group
             group_nodes = [n for n in nodes if n["group"] == gid]
 
-            # Fetch sources & destinations (skip search/outpost groups)
+            # Sources & destinations (search/outpost groups have none). A failed
+            # fetch is reported (stderr + "partial" in the output) rather than
+            # silently dropped, so totals never vary between runs unnoticed.
             src_summary = None
             dst_summary = None
+            src_items: list[dict] = []
+            dst_items: list[dict] = []
+            fetch_errors: list[str] = []
             if gtype not in ("search", "outpost"):
-                src_items = listed.get((gid, "inputs"))
-                if src_items is None:
+                if (gid, "inputs") in failed:
                     src_summary = {"error": "could not fetch"}
+                    fetch_errors.append(f"sources: {_describe_error(failed[(gid, 'inputs')])}")
                 else:
+                    src_items = listed.get((gid, "inputs"), [])
                     src_summary = _count_by_type(src_items)
                     total_sources += src_summary["total"]
 
-                dst_items = listed.get((gid, "outputs"))
-                if dst_items is None:
+                if (gid, "outputs") in failed:
                     dst_summary = {"error": "could not fetch"}
+                    fetch_errors.append(f"destinations: {_describe_error(failed[(gid, 'outputs')])}")
                 else:
+                    dst_items = listed.get((gid, "outputs"), [])
                     dst_summary = _count_by_type(dst_items)
                     total_dests += dst_summary["total"]
+
+            for msg in fetch_errors:
+                click.echo(f"Warning: group '{gid}': could not fetch {msg}", err=True)
 
             # Health of sources/dests
             src_red = 0
@@ -196,6 +207,10 @@ def overview_summary(as_text, as_json):
                 "nodes": len(group_nodes),
                 "healthy_nodes": sum(1 for n in group_nodes if n["status"] == "healthy"),
             }
+            if fetch_errors:
+                detail["partial"] = True
+                detail["fetch_errors"] = fetch_errors
+                partial_groups.append(gid)
             if src_summary and "error" not in src_summary:
                 active_count = sum(src_summary["active"].values())
                 detail["sources"] = f"{active_count} active, {src_summary['disabled']} disabled"
@@ -211,8 +226,17 @@ def overview_summary(as_text, as_json):
 
             group_details.append(detail)
 
+        if partial_groups:
+            click.echo(
+                f"Warning: totals are partial; sources/destinations could not be fetched for: "
+                f"{', '.join(partial_groups)}. Re-run to retry.",
+                err=True,
+            )
+
         if not as_text:
             click.echo(format_output({
+                "partial": bool(partial_groups),
+                "partial_groups": partial_groups,
                 "groups": len(groups),
                 "total_nodes": len(nodes),
                 "healthy_nodes": sum(1 for n in nodes if n["status"] == "healthy"),
@@ -227,6 +251,8 @@ def overview_summary(as_text, as_json):
         # Text output
         click.echo(f"Cribl Environment Summary")
         click.echo(f"{'=' * 70}")
+        if partial_groups:
+            click.echo(f"PARTIAL: could not fetch sources/destinations for {', '.join(partial_groups)}")
         click.echo(f"Groups: {len(groups)}  |  Nodes: {len(nodes)} ({sum(1 for n in nodes if n['status'] == 'healthy')} healthy)  |  Sources: {total_sources}  |  Destinations: {total_dests}")
         click.echo()
 
@@ -236,6 +262,9 @@ def overview_summary(as_text, as_json):
             if d.get("description"):
                 header += f"  — {d['description']}"
             click.echo(header)
+
+            for err in d.get("fetch_errors", []):
+                click.echo(f"    (could not fetch {err})")
 
             if d.get("sources"):
                 line = f"    Sources:      {d['sources']}"

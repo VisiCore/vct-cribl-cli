@@ -329,7 +329,7 @@ cribl edge metrics <node> [-d <duration>] [--summary] [--table]   # also: cribl 
 ### Log scanning
 
 ```bash
-cribl edge errors [-f <fleet>] [-l <limit>] [-q <query>]
+cribl edge errors [-f <fleet>] [--all] [-l <limit>] [-q <query>]   # Edge nodes; --all adds Stream workers
 cribl edge heartbeats [-f <fleet>] [--threshold <seconds>] [--table]
 ```
 
@@ -368,7 +368,7 @@ cribl jobs list-configs -g <group> [--table]
 Version control and deployment. The `deploy` subcommand pushes config to live workers.
 
 ```bash
-cribl version info -g <group>
+cribl version info -g <group>          # commit history (git log), newest first
 cribl version status -g <group>
 cribl version diff -g <group>
 cribl version commit -m "message" -g <group>
@@ -558,20 +558,25 @@ destination is not used: the leader shares it between groups that reuse an id.
 
 ### `health report`: config status
 
-`config_status` lists each group with nodes whose configuration is behind in
-one of three ways (a group with nothing to report is left out):
+`config_status` lists each group whose configuration is behind in one of three
+ways (a group with nothing to report is left out). Uncommitted changes are
+looked for in every group, idle groups and search and outpost groups included:
+config lives on the leader. Whether the newest commit is deployed, and whether
+nodes run it, is judged only for a worker group or fleet that has nodes.
 
 | Field | Meaning |
 |---|---|
 | `total_uncommitted` (the sum of `modified`, `created`, `deleted`, `not_added`, `conflicted`) | Edits on the leader that were never committed |
-| `not_deployed` | `true` when the group's newest commit is not the version it deploys (`latest_commit` vs `deployed_version`): what the Deploy button's badge shows in the UI. A group that has commits and was never deployed (`deployed_version` `null`) counts |
+| `not_deployed` | `true` when the group's newest commit is not the version it deploys (`latest_commit` vs `deployed_version`): what the Deploy button's badge shows in the UI. A group that has commits and was never deployed (`deployed_version` `null`) counts. `null`, with no `errors`, for a group without nodes: there is nothing to deploy to, so it is not judged |
 | `commits_not_deployed` | How many commits are newer than the deployed one. `null` when that cannot be counted: never deployed, or the deployed version is older than every commit listed |
 | `nodes_out_of_sync` | Connected nodes running a different config from the one the group deploys (`hostname`, `config_version`). A version taken with uncommitted changes has a second part (`48787ff-45062c64`); a node on the bare commit is not in sync with it. Both parts are hashes the API gives at different lengths, so each is compared by prefix |
 | `errors` | Present when a part could not be read. That part is then `null` (unknown), never `0`; the others are still reported |
 
 `summary` carries the totals: `groups_uncommitted`, `groups_not_deployed`,
 `nodes_out_of_sync`, and `groups_config_unknown` for groups with `errors`, which
-the first two say nothing about.
+the first two say nothing about. Its group counts add up: `active_groups` (with
+connected nodes), `inactive_groups` (worker groups and fleets without) and
+`ignored_groups` (search and outpost groups without) make `total_groups`.
 
 `io_summary` has one entry per checked group with `healthy` (`true`, `false`,
 or `null` when the group has no health data, was only partly checked, or could
@@ -594,7 +599,7 @@ cribl overview sources -g <group> [--table]
 cribl overview destinations -g <group> [--table]
 ```
 
-`overview summary` outputs all groups, nodes, sources, and destinations as JSON. Use `--text` for the summary a person would read.
+`overview summary` outputs all groups, nodes, sources, and destinations as JSON. Use `--text` for the summary a person would read. If a group's sources or destinations can't be fetched, a warning goes to stderr and the output is marked partial (`partial` / `partial_groups` in JSON); its counts are left out of the totals.
 
 ---
 

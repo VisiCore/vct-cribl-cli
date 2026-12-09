@@ -119,7 +119,7 @@ def test_processes_by_node_uses_per_node_endpoint(mock_get_client):
             "service": "cribl-edge",
             "cpu_pct": 5.7,
             "mem_pct": 3.8,
-            "mem": "305.11 MB",
+            "mem": "305.11 MiB",
             "threads": 12,
             "cmdline": "/opt/cribl/bin/cribl server",
         }

@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 from click.testing import CliRunner
 
 from cribl_cli.cli import cli
@@ -165,3 +166,23 @@ def test_singular_saved_search_help_text():
 
     assert "saved search" in result.output
     assert "saved searche." not in result.output
+
+
+@pytest.mark.parametrize("plural,singular", [
+    ("licenses", "license"),
+    ("processes", "process"),
+    ("policies", "policy"),
+    ("saved-searches", "saved-search"),
+    ("trust-policies", "trust-policy"),
+    ("messages", "message"),
+    ("sources", "source"),
+    ("regex", "regex"),
+])
+def test_singular(plural, singular):
+    from cribl_cli.commands.command_factory import _singular
+    assert _singular(plural) == singular
+
+
+def test_licenses_help_text():
+    result = CliRunner().invoke(cli, ["licenses", "get", "--help"])
+    assert "Get a license." in result.output

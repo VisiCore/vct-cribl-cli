@@ -128,6 +128,8 @@ subscriptions, teams, trust-policies, usage-groups, users
 - Node metrics history is short (Stream workers keep ~10 minutes). Anything that
   reports over a time window must say what it actually covered — use
   `metrics_coverage()` (`covered_minutes`, `partial_window`).
+- Byte sizes go through `utils/units.format_bytes` (binary: divides by 1024, labelled
+  KiB/MiB/GiB/TiB). Don't write a private formatter or label 1024-based values KB/MB/GB.
 - `--timeout` / `CRIBL_TIMEOUT` sets the per-request timeout (default 30s).
 - Config tests mock the filesystem to avoid touching real `~/.criblrc`.
 - `health check` lists unhealthy sources, destinations and scheduled collectors
@@ -253,13 +255,17 @@ subscriptions, teams, trust-policies, usage-groups, users
   group filter. `io_summary` carries each group's counts (own, `pack_*`,
   `unlisted_*`: they add up to its unhealthy items) and `healthy` (None: no health
   data, or the group could not be read and has `error`); the count is
-  `summary.groups_health_unknown`. `config_status` lists each group with
-  nodes that has uncommitted changes (conflicted files included), a newest
+  `summary.groups_health_unknown`. `config_status` lists each group
+  that has uncommitted changes (conflicted files included), a newest
   commit that is not the version it deploys (`not_deployed`, with
   `commits_not_deployed` when countable: the group's `configVersion` against
   `GET /m/{g}/version`, newest first; the UI's Deploy badge; a group never
   deployed counts), or connected nodes running another config
-  (`nodes_out_of_sync`: the node's `info.cribl.config.version`). The three are
+  (`nodes_out_of_sync`: the node's `info.cribl.config.version`). Uncommitted
+  changes are checked on every group (config lives on the leader); the other
+  two only on a worker group or fleet with nodes, since an idle group is
+  routinely commits behind (`not_deployed` None, no error, commit log not
+  read). The three are
   read independently; a part that cannot be read is None with the reason in
   `errors`, never 0. Commits are matched by prefix (`_same_commit`: they come
   in short and long forms); a node matches its group only if the uncommitted

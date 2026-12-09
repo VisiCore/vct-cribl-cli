@@ -1,7 +1,6 @@
 """FinOps commands — credit consumption tracking and license utilization."""
 from __future__ import annotations
 
-import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -11,14 +10,6 @@ from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.license_usage import get_license_usage
 from cribl_cli.output.formatter import format_output, json_default_options
 from cribl_cli.utils.errors import handle_error
-
-
-def _format_bytes(n: float) -> str:
-    if n == 0:
-        return "0 B"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = int(min(len(units) - 1, math.log(abs(n), 1024)))
-    return f"{n / (1024 ** i):.1f} {units[i]}"
 
 
 def _get_license_quota(client) -> float:
