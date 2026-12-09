@@ -12,7 +12,7 @@ from cribl_cli.api.endpoints.workers import (
 )
 from cribl_cli.config.loader import config_from_context, load_config
 from cribl_cli.output.formatter import format_output
-from cribl_cli.utils.confirm import require_yes
+from cribl_cli.utils.confirm import dry_run_active, require_yes
 from cribl_cli.utils.errors import handle_error
 
 
@@ -35,7 +35,7 @@ def _format_bytes(n: int | float) -> str:
     type=click.Choice(["stream", "edge", "search", "outpost"]),
     help="Only groups of this product type (edge = fleets).",
 )
-@click.option("--table", "use_table", is_flag=True)
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def workers_list(group_type, use_table):
     """List every group: Stream worker groups, Edge fleets, and the search
     and outpost groups. Narrow with --type."""
@@ -83,8 +83,9 @@ def workers_nodes(group, all_products, use_table):
 
 @workers_group.command("get")
 @click.argument("group_id")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def workers_get(group_id, use_table):
+    """Show one worker group or Edge fleet: its settings, node count and deployed config version."""
     try:
         client = get_client()
         data = get_worker_group(client, group_id)
@@ -121,6 +122,11 @@ def workers_deploy(group, yes):
 def workers_add(group, token, cribl_version, port, container_name, show_only, image):
     """Spin up a new Cribl worker in Docker and connect it to a worker group.
 
+    The container runs on this machine, and the worker it starts joins the
+    live group: it is given the group's config and can start taking data.
+    With --dry-run (here or as the global option) the docker command is
+    printed and nothing is started.
+
     Requires the leader auth token from Settings > Distributed Settings in the Cribl UI.
 
     Examples:
@@ -130,6 +136,8 @@ def workers_add(group, token, cribl_version, port, container_name, show_only, im
       cribl workers add default --token <TOKEN> --version 4.16.1 --port 9420
     """
     try:
+        # The global --dry-run means the same as this command's own.
+        show_only = show_only or dry_run_active()
         # Resolve leader host from the config this invocation is using, so
         # -p/--profile and --base-url apply here too.
         cfg = config_from_context() or load_config()
@@ -265,9 +273,23 @@ def workers_add(group, token, cribl_version, port, container_name, show_only, im
 
 @workers_group.command("rm", help="Stop and remove a Docker worker container.")
 @click.argument("container_name")
-def workers_rm(container_name):
-    """Stop and remove a Cribl worker Docker container."""
+@click.option("--yes", is_flag=True, help="Confirm. Required to proceed.")
+def workers_rm(container_name, yes):
+    """Stop and remove a Cribl worker Docker container.
+
+    The container is on this machine; the worker in it leaves its group, which
+    then has one node fewer. Requires --yes. Under --dry-run the docker
+    commands are printed and nothing is stopped.
+    """
+    require_yes(
+        yes,
+        f"This will stop and remove container '{container_name}'; the worker in it leaves its group.\n"
+        f"Pass --yes to confirm, or preview with: cribl --dry-run workers rm {container_name}",
+    )
     try:
+        if dry_run_active():
+            click.echo(f"dry-run: docker stop {container_name} && docker rm {container_name} (not run)", err=True)
+            return
         click.echo(f"Stopping container '{container_name}'...", err=True)
 
         # Stop the container — tolerate "not running" / "No such container"

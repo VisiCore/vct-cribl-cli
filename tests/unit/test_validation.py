@@ -106,3 +106,42 @@ def test_deep_merge_does_not_mutate():
     assert result == {"a": {"b": 1, "c": 2}}
     assert base == {"a": {"b": 1}}
     assert updates == {"a": {"c": 2}}
+
+
+# ---------------------------------------------------------------------------
+# JSON arguments from a file or stdin
+# ---------------------------------------------------------------------------
+
+
+def test_parse_json_reads_a_file(tmp_path):
+    body = tmp_path / "body.json"
+    body.write_text('{"id": "p1", "conf": {"functions": []}}')
+
+    assert parse_json(f"@{body}") == {"id": "p1", "conf": {"functions": []}}
+
+
+def test_parse_json_reads_stdin(monkeypatch):
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"from": "stdin"}'))
+
+    assert parse_json("@-") == {"from": "stdin"}
+
+
+def test_parse_json_file_problems_are_clear_errors(tmp_path, monkeypatch):
+    import io
+
+    empty = tmp_path / "empty.json"
+    empty.write_text("  \n")
+    bad = tmp_path / "bad.json"
+    bad.write_text("{nope")
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    with pytest.raises(ValueError, match="Cannot read pipeline config from .*missing.json"):
+        parse_json(f"@{tmp_path / 'missing.json'}", "pipeline config")
+    with pytest.raises(ValueError, match="empty.json is empty"):
+        parse_json(f"@{empty}")
+    with pytest.raises(ValueError, match="stdin is empty"):
+        parse_json("@-")
+    with pytest.raises(ValueError, match=r"Invalid JSON \(from .*bad.json\)"):
+        parse_json(f"@{bad}")

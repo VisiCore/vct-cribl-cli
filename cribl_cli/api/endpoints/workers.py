@@ -58,6 +58,7 @@ def list_nodes(
             "platform": info.get("platform", ""),
             "version": cribl.get("version", ""),
             "distMode": cribl.get("distMode", ""),
+            "config_version": (cribl.get("config") or {}).get("version"),
         })
     return nodes
 

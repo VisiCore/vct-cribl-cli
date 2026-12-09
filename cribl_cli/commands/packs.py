@@ -35,6 +35,7 @@ def packs_group():
 @click.option("-g", "--group", default=None, help="Worker group.")
 @click.option("--table", "use_table", is_flag=True, help="Table output.")
 def packs_list(group, use_table):
+    """List the packs installed in a group."""
     try:
         client = get_client()
         g = resolve_group(client, group)
@@ -49,6 +50,7 @@ def packs_list(group, use_table):
 @click.option("-g", "--group", default=None, help="Worker group.")
 @click.option("--table", "use_table", is_flag=True, help="Table output.")
 def packs_get(pack_id, group, use_table):
+    """Show one installed pack's metadata."""
     try:
         client = get_client()
         g = resolve_group(client, group)
@@ -63,10 +65,14 @@ def packs_get(pack_id, group, use_table):
 @click.argument("json_config")
 @click.option("-g", "--group", default=None, help="Worker group.")
 def packs_create(json_config, group):
+    """Create a pack from JSON_CONFIG, the body of POST /packs (inline JSON, @FILE, or @- for stdin).
+
+    To install a packaged .crbl file or a pack from the Dispensary, use `packs install`.
+    """
     try:
+        body = parse_json(json_config, "packs")
         client = get_client()
         g = resolve_group(client, group, write=True)
-        body = parse_json(json_config, "packs")
         data = create_pack(client, g, body)
         click.echo(format_output(data))
     except Exception as e:
@@ -85,11 +91,11 @@ def packs_update(pack_id, json_config, group):
     leaves the other conf fields alone). Preview with: cribl --dry-run ...
     """
     try:
+        updates = parse_json(json_config, "packs")
         client = get_client()
         g = resolve_group(client, group, write=True)
         existing = get_pack(client, g, pack_id)
         existing = unwrap_item(existing)
-        updates = parse_json(json_config, "packs")
         merged = merge_update(existing, updates)
         data = update_pack(client, g, pack_id, merged)
         click.echo(format_output(data))
@@ -101,6 +107,7 @@ def packs_update(pack_id, json_config, group):
 @click.argument("pack_id")
 @click.option("-g", "--group", default=None, help="Worker group.")
 def packs_delete(pack_id, group):
+    """Uninstall a pack from a group. Staged until committed and deployed."""
     try:
         client = get_client()
         g = resolve_group(client, group, write=True)

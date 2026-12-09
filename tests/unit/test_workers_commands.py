@@ -41,7 +41,7 @@ def test_rm_success(mock_client, mock_run):
         _completed(0),  # docker rm
     ]
     runner = CliRunner()
-    result = runner.invoke(cli, ["workers", "rm", "my-container"], catch_exceptions=False)
+    result = runner.invoke(cli, ["workers", "rm", "my-container", "--yes"], catch_exceptions=False)
 
     assert result.exit_code == 0
     assert '"removed"' in result.output
@@ -57,7 +57,7 @@ def test_rm_stop_fails_rm_succeeds(mock_client, mock_run):
         _completed(0),  # docker rm
     ]
     runner = CliRunner()
-    result = runner.invoke(cli, ["workers", "rm", "my-container"], catch_exceptions=False)
+    result = runner.invoke(cli, ["workers", "rm", "my-container", "--yes"], catch_exceptions=False)
 
     assert result.exit_code == 0
     assert '"removed"' in result.output
@@ -72,7 +72,7 @@ def test_rm_container_not_found(mock_client, mock_run):
         _completed(1, stderr="Error: No such container: foo"),  # docker rm
     ]
     runner = CliRunner()
-    result = runner.invoke(cli, ["workers", "rm", "foo"])
+    result = runner.invoke(cli, ["workers", "rm", "foo", "--yes"])
 
     assert result.exit_code != 0
     assert "does not exist" in result.output or "does not exist" in (result.output + getattr(result, "stderr", ""))
@@ -87,7 +87,7 @@ def test_rm_docker_rm_other_error(mock_client, mock_run):
         _completed(1, stderr="permission denied"),  # docker rm fails
     ]
     runner = CliRunner()
-    result = runner.invoke(cli, ["workers", "rm", "my-container"])
+    result = runner.invoke(cli, ["workers", "rm", "my-container", "--yes"])
 
     assert result.exit_code != 0
 
@@ -97,7 +97,7 @@ def test_rm_docker_rm_other_error(mock_client, mock_run):
 def test_rm_docker_not_installed(mock_client, mock_run):
     """Docker not installed — FileNotFoundError caught, clear message."""
     runner = CliRunner()
-    result = runner.invoke(cli, ["workers", "rm", "my-container"])
+    result = runner.invoke(cli, ["workers", "rm", "my-container", "--yes"])
 
     assert result.exit_code != 0
 

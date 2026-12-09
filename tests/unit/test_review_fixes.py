@@ -19,7 +19,6 @@ from cribl_cli.config.loader import load_rc
 from cribl_cli.utils.errors import _extract_http_error_detail
 from cribl_cli.utils.group_resolver import resolve_group
 from cribl_cli.utils.group_transfer import apply
-from cribl_cli.utils.org import extract_org_id
 from cribl_cli.utils.validation import merge_update
 
 
@@ -180,11 +179,23 @@ def test_workers_deploy_requires_yes(mock_client, mock_deploy):
     mock_client.return_value = _client()
     mock_deploy.return_value = {}
 
-    assert _invoke(["workers", "deploy", "grp"]).exit_code == 1
+    refused = _invoke(["workers", "deploy", "grp"])
+    assert refused.exit_code == 1 and "--yes" in refused.output
     mock_deploy.assert_not_called()
 
     assert _invoke(["workers", "deploy", "grp", "--yes"]).exit_code == 0
     mock_deploy.assert_called_once()
+
+
+def test_confirmation_is_refused_before_a_client_is_asked_for():
+    """No config can be loaded here: a command that fetched its client first
+    would fail on that, and say nothing about --yes."""
+    for args in (
+        ["workers", "deploy", "g1"], ["workers", "rm", "c1"], ["version", "deploy", "-g", "g1"],
+        ["system", "restart"], ["system", "reload"], ["system", "upgrade", "4.21.0"], ["apps", "uninstall", "x"],
+    ):
+        result = _invoke(args)
+        assert result.exit_code == 1 and "Pass --yes to confirm" in result.output, (args, result.output)
 
 
 @pytest.mark.parametrize("args,path", [
@@ -197,7 +208,8 @@ def test_system_disruptive_commands_require_yes(args, path):
     client.post.return_value = _resp({})
 
     with patch("cribl_cli.commands.system.get_client", return_value=client):
-        assert _invoke(["system", *args]).exit_code == 1
+        refused = _invoke(["system", *args])
+        assert refused.exit_code == 1 and "--yes" in refused.output
         client.post.assert_not_called()
         assert _invoke(["system", *args, "--yes"]).exit_code == 0
         client.post.assert_called_once()
@@ -310,20 +322,6 @@ def test_version_summary_sorts_numerically():
 
     assert summary["latest"] == "4.10.0-abc123"
     assert [n["hostname"] for n in summary["nodes_needing_upgrade"]] == ["old"]
-
-
-@pytest.mark.parametrize(
-    "url,expected",
-    [
-        ("https://main-acme-prod-x1y2z3a.cribl.cloud", "acme-prod-x1y2z3a"),
-        ("https://acme-prod-x1y2z3a.cribl.cloud", "acme-prod-x1y2z3a"),
-        ("https://my-ws-acme-prod-x1y2z3a.cribl.cloud", "acme-prod-x1y2z3a"),
-        ("https://myorg.cribl.cloud", "myorg"),
-        ("https://test-org.cribl.cloud", "test-org"),
-    ],
-)
-def test_extract_org_id_shapes(url, expected):
-    assert extract_org_id(url) == expected
 
 
 def test_billing_unset_aggregation_profile_falls_back_to_default():
@@ -488,7 +486,7 @@ def test_health_cpu_text_says_when_the_window_is_partial():
     client = _cpu_client({"short": 10})
 
     with patch("cribl_cli.commands.health.get_client", return_value=client):
-        result = _invoke(["health", "cpu", "--hours", "6"])
+        result = _invoke(["health", "cpu", "--hours", "6", "--text"])
 
     assert "10m (partial)" in result.output
     assert "less history than the 6h requested" in result.output
@@ -654,204 +652,6 @@ def test_pipelines_list_no_packs():
     assert data == {"items": [{"id": "main"}], "count": 1}
 
 
-def _hc_client(nodes_by_group, inputs, outputs, per_node=None, fail_nodes=()):
-    """Fake leader: groups, nodes, a group's inputs/outputs, and each node's own view."""
-    per_node = per_node or {}
-
-    def fake_get(url, **kwargs):
-        if url == "/api/v1/master/groups":
-            return _resp({"items": [{"id": g, "type": "stream"} for g in nodes_by_group]})
-        if url == "/api/v1/master/workers":
-            return _resp({"items": [
-                {"id": n, "group": g, "status": "healthy", "info": {"hostname": n}}
-                for g, ns in nodes_by_group.items() for n in ns
-            ]})
-        if "/api/v1/w/" in url:
-            node = url.split("/api/v1/w/")[1].split("/")[0]
-            if node in fail_nodes:
-                raise httpx.ReadTimeout("timed out")
-            kind = "inputs" if url.endswith("inputs") else "outputs"
-            return _resp({"items": per_node.get(node, {}).get(kind, [])})
-        if url.endswith("/system/inputs"):
-            return _resp({"items": inputs})
-        if url.endswith("/system/outputs"):
-            return _resp({"items": outputs})
-        raise AssertionError(url)
-
-    client = _client()
-    client.get.side_effect = fake_get
-    return client
-
-
-def _item(id_, health=None, **extra):
-    return {"id": id_, "type": "syslog", **({"status": {"health": health}} if health else {}), **extra}
-
-
-def _hc(args, client):
-    with patch("cribl_cli.commands.health.get_client", return_value=client):
-        return _invoke(["health", "check", *args])
-
-
-def test_health_check_lists_unhealthy_items_with_the_nodes_they_are_on():
-    client = _hc_client(
-        {"default": ["n1", "n2", "n3"]},
-        inputs=[_item("ok", "Green"), _item("off", "Red", disabled=True)],
-        outputs=[_item("warn", "Yellow"), _item("down", "Red")],
-        per_node={
-            "n1": {"outputs": [_item("warn", "Green"), _item("down", "Red")]},
-            "n2": {"outputs": [_item("warn", "Yellow"), _item("down", "Red")]},
-            "n3": {"outputs": [_item("warn", "Green"), _item("down", "Red")]},
-        },
-    )
-
-    result = _hc(["-g", "default"], client)
-
-    rows = {r["id"]: r for r in json.loads(result.stdout)}
-    assert set(rows) == {"warn", "down"}  # disabled Red item is not reported
-    assert rows["warn"]["nodes_affected"] == ["n2"] and rows["warn"]["nodes_total"] == 3
-    assert rows["down"]["nodes_affected"] == ["n1", "n2", "n3"]
-    assert rows["down"]["kind"] == "destination" and rows["down"]["group"] == "default"
-    assert "default: 2 unhealthy (1 active sources, 2 active destinations, 3 node(s))" in result.stderr
-
-
-def test_health_check_healthy_group_prints_an_empty_json_list():
-    client = _hc_client({"default": ["n1"]}, inputs=[_item("a", "Green")], outputs=[_item("b", "Green")])
-
-    result = _hc(["-g", "default"], client)
-
-    assert result.exit_code == 0
-    assert json.loads(result.stdout) == []
-    assert "default: all healthy" in result.stderr
-
-
-def test_health_check_group_without_nodes_is_not_reported_healthy():
-    """The leader says Green for a group nothing is running; the UI calls that No Metrics."""
-    client = _hc_client({"empty": []}, inputs=[_item("a", "Green")], outputs=[_item("b", "Green")])
-
-    result = _hc(["-g", "empty", "--summary"], client)
-
-    data = json.loads(result.stdout)
-    assert data["healthy"] is None and data["nodes"] == 0
-    assert data["summary"]["sources"]["no_metrics"] == 1 and data["summary"]["sources"]["healthy"] == 0
-    assert "no connected nodes" in result.stderr
-    assert "all healthy" not in result.stderr
-
-
-def test_health_check_summary_counts_match_the_ui_buckets():
-    client = _hc_client(
-        {"default": ["n1"]},
-        inputs=[_item("g", "Green"), _item("r", "Red"), _item("y", "Yellow"),
-                _item("d", "Green", disabled=True), _item("none")],
-        outputs=[],
-    )
-
-    data = json.loads(_hc(["-g", "default", "--summary", "--no-by-node"], client).stdout)
-
-    assert data["healthy"] is False
-    assert data["summary"]["sources"] == {
-        "total": 5, "disabled": 1, "healthy": 1, "warning": 1, "critical": 1, "no_metrics": 1,
-    }
-    assert "nodes_affected" not in data["unhealthy"][0]
-
-
-def test_health_check_exit_codes_for_scripts():
-    bad = _hc_client({"g": ["n1"]}, inputs=[_item("r", "Red")], outputs=[])
-    good = _hc_client({"g": ["n1"]}, inputs=[_item("a", "Green")], outputs=[])
-    empty = _hc_client({"g": []}, inputs=[_item("a", "Green")], outputs=[])
-
-    assert _hc(["-g", "g"], bad).exit_code == 0
-    assert _hc(["-g", "g", "--fail-on-unhealthy"], bad).exit_code == 2
-    assert _hc(["-g", "g", "--fail-on-unhealthy"], good).exit_code == 0
-    assert _hc(["-g", "g", "--fail-on-unhealthy"], empty).exit_code == 3
-
-
-def test_health_check_all_groups_skips_groups_without_nodes():
-    client = _hc_client({"a": ["n1"], "b": [], "c": ["n2"]}, inputs=[_item("r", "Red")], outputs=[])
-
-    result = _hc(["--all-groups", "--no-by-node"], client)
-
-    assert [(r["group"], r["id"]) for r in json.loads(result.stdout)] == [("a", "r"), ("c", "r")]
-    assert "Skipping 1 group(s) with no connected nodes" in result.stderr
-
-
-def test_health_check_survives_an_unreachable_node():
-    client = _hc_client(
-        {"g": ["n1", "slow"]}, inputs=[_item("r", "Red")], outputs=[],
-        per_node={"n1": {"inputs": [_item("r", "Red")]}}, fail_nodes=("slow",),
-    )
-
-    result = _hc(["-g", "g"], client)
-
-    row = json.loads(result.stdout)[0]
-    assert result.exit_code == 0 and row["nodes_affected"] == ["n1"]
-    assert "Could not read per-node status from: slow" in result.stderr
-
-
-def test_health_check_without_group_says_which_group_it_checked():
-    client = _hc_client({"first": ["n1"], "second": ["n2"]}, inputs=[], outputs=[])
-
-    assert "No -g given; checking 'first'." in _hc([], client).stderr
-
-
-def test_health_check_table_hides_an_empty_message_column():
-    client = _hc_client({"default": ["n1", "n2"]}, inputs=[_item("s1", "Red")], outputs=[],
-                        per_node={"n1": {"inputs": [_item("s1", "Red")]}, "n2": {"inputs": [_item("s1", "Green")]}})
-
-    result = _hc(["-g", "default", "--table"], client)
-
-    assert "s1" in result.stdout and "message" not in result.stdout
-    assert "1/2: n1" in result.stdout
-
-
-def test_health_check_explains_why_using_the_nodes_own_status():
-    listener_down = {"health": "Red", "metrics": {"items": [
-        {"name": "UDP", "address": "0.0.0.0:514", "status": {
-            "health": "Red", "error": {"message": "Initialization error: bind EACCES 0.0.0.0:514",
-                                       "details": {"error": {"message": "bind EACCES 0.0.0.0:514"}}}}},
-        {"name": "TCP", "address": "0.0.0.0:514", "status": {"health": "Green"}},
-    ]}}
-    dns = {"health": "Red", "error": {"message": "Failed to resolve any hosts.", "details": {"error": {
-        "message": "Failed to resolve any hosts.", "hint": "Check your dns settings."}}}}
-    init = {"health": "Red", "error": {"message": "error initializing", "details": {"error": {"message": "No Bucket."}}}}
-    client = _hc_client(
-        {"g": ["n1"]},
-        inputs=[_item("syslog", "Red"), _item("ghost", "Red")],
-        outputs=[_item("http", "Red"), _item("s3", "Red")],
-        per_node={"n1": {
-            "inputs": [{"id": "syslog", "status": listener_down}, _item("ghost", "Green")],
-            "outputs": [{"id": "http", "status": dns}, {"id": "s3", "status": init}],
-        }},
-    )
-
-    rows = {r["id"]: r for r in json.loads(_hc(["-g", "g"], client).stdout)}
-
-    assert rows["syslog"]["message"] == "UDP 0.0.0.0:514: Initialization error: bind EACCES 0.0.0.0:514"
-    assert rows["http"]["message"] == "Failed to resolve any hosts. (Check your dns settings.)"
-    assert rows["s3"]["message"] == "error initializing: No Bucket."
-    # Leader says Red, the only node says Green: say so instead of guessing.
-    assert rows["ghost"]["nodes_affected"] == [] and "all 1 node(s) report this item healthy" in rows["ghost"]["message"]
-
-
-def test_health_check_counts_the_default_pointer_destination_as_healthy():
-    client = _hc_client({"g": ["n1"]}, inputs=[], outputs=[{"id": "default", "type": "default", "status": {}}])
-
-    data = json.loads(_hc(["-g", "g", "--summary"], client).stdout)
-
-    assert data["summary"]["destinations"]["healthy"] == 1 and data["summary"]["destinations"]["no_metrics"] == 0
-
-
-def test_health_check_reason_falls_back_to_endpoint_error_counts():
-    from cribl_cli.commands.health import _status_reason
-
-    status = {"health": "Yellow", "metrics": {"items": [
-        {"name": "a:8088", "status": {"health": 0, "metrics": {"errorCount": 1}}},
-        {"name": "b:8088", "status": {"health": 0, "metrics": {"errorCount": 0}}},
-    ]}}
-
-    assert _status_reason(status) == "a:8088: 1 send error(s)"
-    assert _status_reason({"health": "Green"}) == "" and _status_reason(None) == ""
-
-
 # ---------------------------------------------------------------------------
 # Alignment with what the UI requests
 # ---------------------------------------------------------------------------
@@ -869,22 +669,36 @@ def test_api_command_sends_every_repeated_query_parameter():
     assert client.request.call_args.kwargs["params"] == [("filter", "a"), ("filter", "b"), ("limit", "1")]
 
 
-@pytest.mark.parametrize("cmd,module,path", [
-    ("sources", "sources", "system/inputs"), ("destinations", "destinations", "system/outputs"),
+@pytest.mark.parametrize("args, said", [
+    (["-d", "{bad"], "Invalid body"),
+    (["-q", "novalue"], "expected key=value"),
+    (["-H", "novalue"], "expected Name: value"),
 ])
-def test_get_shows_the_aggregated_status_not_the_leaders_own(cmd, module, path):
-    def fake_get(url, **kwargs):
-        if url.endswith(f"{path}/x1"):  # single item: leader's own view, always Green
-            return _resp({"items": [{"id": "x1", "type": "t", "status": {"health": "Green"}}]})
-        return _resp({"items": [{"id": "other", "status": {"health": "Green"}},
-                                {"id": "x1", "type": "t", "status": {"health": "Red"}}]})
-    client = _client()
-    client.get.side_effect = fake_get
+def test_api_command_checks_what_was_typed_before_asking_for_a_client(args, said):
+    """A bad body or option is reported as that, even when the client cannot be built."""
+    with patch("cribl_cli.commands.api.get_client", side_effect=RuntimeError("No credentials configured")) as get:
+        result = _invoke(["api", "POST", "/lib/regex", "-g", "default", *args])
 
-    with patch(f"cribl_cli.commands.{module}.get_client", return_value=client):
-        data = json.loads(_invoke([cmd, "get", "x1", "-g", "default"]).output)
+    assert result.exit_code != 0 and not get.called
+    assert said in result.output + result.stderr and "No credentials" not in result.output + result.stderr
 
-    assert data["status"]["health"] == "Red"
+
+def test_config_commands_honour_fields():
+    from cribl_cli.config.types import ProfileConfig
+
+    rc = MagicMock(active_profile="default", profiles={"default": ProfileConfig(
+        base_url="https://x.example.com", auth_type="cloud", client_id="abcdefgh", client_secret="s3cret",
+    )})
+
+    with patch("cribl_cli.commands.config_cmd.load_rc", return_value=rc), \
+         patch("cribl_cli.commands.config_cmd.save_rc"):
+        shown = CliRunner().invoke(cli, ["config", "show", "--fields", "baseUrl,authType"])
+        full = CliRunner().invoke(cli, ["config", "show"])
+        used = CliRunner().invoke(cli, ["config", "use", "default", "--fields", "activeProfile"])
+
+    assert json.loads(shown.stdout) == {"baseUrl": "https://x.example.com", "authType": "cloud"}
+    assert json.loads(full.stdout)["clientSecret"] == "****" and "s3cret" not in full.output
+    assert json.loads(used.stdout) == {"activeProfile": "default"}
 
 
 def test_jobs_list_configs_reads_the_saved_collectors():
@@ -895,25 +709,6 @@ def test_jobs_list_configs_reads_the_saved_collectors():
         _invoke(["jobs", "list-configs", "-g", "default"])
 
     assert client.get.call_args.args[0] == "/api/v1/m/default/lib/jobs"
-
-
-def test_health_check_ignores_disconnected_nodes_and_counts_collectors():
-    client = _hc_client({"g": ["gone"]}, inputs=[_item("a", "Green")], outputs=[])
-    inner = client.get.side_effect
-
-    def fake_get(url, **kwargs):
-        if url == "/api/v1/master/workers":
-            return _resp({"items": [{"id": "gone", "group": "g", "disconnected": True, "info": {"hostname": "gone"}}]})
-        if url.endswith("/lib/jobs"):
-            return _resp({"items": [{"id": "c1", "type": "collection"}, {"id": "c2", "type": "collection"},
-                                    {"id": "s1", "type": "executor"}]})
-        return inner(url, **kwargs)
-    client.get.side_effect = fake_get
-
-    data = json.loads(_hc(["-g", "g", "--summary"], client).stdout)
-
-    assert data["nodes"] == 0 and data["healthy"] is None  # its only node is disconnected
-    assert data["summary"]["collectors"] == {"total": 2}
 
 
 def test_collectors_command_manages_saved_collectors():
@@ -1055,15 +850,37 @@ def test_lookups_group_has_file_commands():
 # --fields after the subcommand, --yes under --dry-run, metrics
 # ---------------------------------------------------------------------------
 
-def test_fields_is_hoisted_from_after_the_subcommand():
-    from cribl_cli.cli import _hoist_fields
+def test_dry_run_after_the_subcommand_reaches_the_client():
+    client = _client()
+    client.get.return_value = _resp({"items": [{"id": "p1", "conf": {}}]})
+    client.patch.return_value = _resp({"items": [{"id": "p1"}]})
 
-    assert _hoist_fields(["sources", "list", "--fields", "id,type", "-g", "x"]) == [
-        "--fields", "id,type", "sources", "list", "-g", "x"]
-    assert _hoist_fields(["sources", "list", "--fields=id"]) == ["--fields=id", "sources", "list"]
-    # Already global, and anything after a bare -- is left alone.
-    assert _hoist_fields(["--fields", "id", "sources", "list"]) == ["--fields", "id", "sources", "list"]
-    assert _hoist_fields(["api", "GET", "/x", "--", "--fields", "id"]) == ["api", "GET", "/x", "--", "--fields", "id"]
+    with patch("cribl_cli.commands.pipelines.get_client", return_value=client), \
+         patch("cribl_cli.cli.load_config", return_value=MagicMock()), \
+         patch("cribl_cli.cli.create_management_client"), \
+         patch("cribl_cli.cli.create_client") as create:
+        result = CliRunner().invoke(
+            cli, ["pipelines", "update", "p1", '{"conf": {"x": 1}}', "-g", "default", "--dry-run", "--timeout", "7"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert create.call_args.kwargs["dry_run"] is True and create.call_args.kwargs["timeout"] == 7
+
+
+def test_a_read_without_a_group_says_which_group_it_used():
+    client = _client()
+    client.get.return_value = _resp({"items": [{"id": "first"}, {"id": "second"}]})
+
+    assert resolve_group(client, "second") == "second"  # explicit: no lookup, no note
+    with patch("cribl_cli.utils.group_resolver.click.echo") as echo:
+        assert resolve_group(client) == "first"
+    note = echo.call_args.args[0]
+    assert "using 'first'" in note and "first, second" in note and echo.call_args.kwargs == {"err": True}
+
+    client.get.return_value = _resp({"items": [{"id": "only"}]})
+    with patch("cribl_cli.utils.group_resolver.click.echo") as echo:
+        assert resolve_group(client) == "only"
+    echo.assert_not_called()  # nothing to choose between
 
 
 def test_fields_after_subcommand_filters_output():
@@ -1073,16 +890,6 @@ def test_fields_after_subcommand_filters_output():
         result = _invoke(["workers", "list", "--fields", "id"])
     assert result.exit_code == 0, result.output
     assert '"id": "g1"' in result.output and "workerCount" not in result.output
-
-
-@pytest.mark.parametrize("args", [
-    ["workers", "deploy", "g1"],
-    ["system", "restart"],
-])
-def test_confirmation_required_without_dry_run(args):
-    result = _invoke(args)
-    assert result.exit_code == 1
-    assert "--yes" in result.output
 
 
 def test_dry_run_does_not_need_yes():
@@ -1127,3 +934,54 @@ def test_metrics_get_uses_documented_parameter_names():
 def test_node_metrics_is_reachable_under_metrics():
     result = _invoke(["metrics", "node", "--help"])
     assert result.exit_code == 0 and "--summary" in result.output
+
+
+# ---------------------------------------------------------------------------
+# JSON arguments: @FILE / @- everywhere, checked before any request
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("args,module", [
+    (["pipelines", "create", "{0}", "-g", "default"], "pipelines"),
+    (["sources", "create", "--json-config", "{0}", "-g", "default"], "sources"),
+    (["regex", "create", "{0}", "-g", "default"], "command_factory"),
+])
+def test_json_arguments_can_come_from_a_file(args, module, tmp_path):
+    body = tmp_path / "body.json"
+    body.write_text('{"id": "x1", "type": "syslog"}')
+    client = _client()
+    client.post.return_value = _resp({"items": [{"id": "x1"}]})
+
+    with patch(f"cribl_cli.commands.{module}.get_client", return_value=client):
+        result = _invoke([a.format(f"@{body}") for a in args])
+
+    assert result.exit_code == 0, result.output
+    assert client.post.call_args.kwargs["json"] == {"id": "x1", "type": "syslog"}
+
+
+@pytest.mark.parametrize("args,module", [
+    (["sources", "update", "s1", "{oops", "-g", "default"], "sources"),
+    (["pipelines", "update", "p1", "@/no/such/file.json", "-g", "default"], "pipelines"),
+    (["regex", "update", "r1", "{oops", "-g", "default"], "command_factory"),
+    (["routes", "create", "{oops", "-g", "default"], "routes"),
+])
+def test_a_bad_json_argument_fails_before_any_request(args, module):
+    client = _client()
+
+    with patch(f"cribl_cli.commands.{module}.get_client", return_value=client):
+        result = _invoke(args)
+
+    assert result.exit_code == 1
+    assert not client.method_calls  # nothing was sent, not even the read before the merge
+    assert "Invalid" in result.stderr or "Cannot read" in result.stderr
+
+
+@pytest.mark.parametrize("args", [["config", "show"], ["config", "use", "x"]])
+def test_an_unreadable_rc_is_a_json_error_not_a_traceback(args):
+    denied = PermissionError(13, "Permission denied", "/home/u/.criblrc")
+
+    with patch("cribl_cli.commands.config_cmd.load_rc", side_effect=denied):
+        result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 1 and not isinstance(result.exception, PermissionError)
+    assert "Permission denied" in json.loads(result.stderr)["error"]

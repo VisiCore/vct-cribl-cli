@@ -5,8 +5,10 @@ import click
 
 from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.workers import list_all_nodes
-from cribl_cli.output.formatter import format_output
-from cribl_cli.utils.errors import handle_error
+from cribl_cli.output.formatter import format_output, json_default_options
+from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.errors import DryRunAbort, handle_error
+from cribl_cli.utils.io_health import fetch_metric_health, match_levels
 
 
 def _format_bytes(n: int | float) -> str:
@@ -30,15 +32,80 @@ def _count_by_type(items: list[dict], type_key: str = "type", disabled_key: str 
     return {"active": active, "disabled": disabled_count, "total": len(items)}
 
 
+def _levels(metric: dict | None, group: str, kind: str, items: list[dict]) -> dict:
+    """``{item id: 0|1|2|None}`` from the group's health metric (what the UI shows).
+
+    The status the leader attaches to these items is shared between groups
+    that reuse an id, so it is not used.
+    """
+    rows = (metric or {}).get(group, {}).get(kind, {})
+    return match_levels(rows, [i for i in items if isinstance(i, dict)])
+
+
+def _count_level(levels: dict, items: list[dict], level: int) -> int:
+    return sum(1 for i in items if not i.get("disabled") and levels.get(str(i.get("id"))) == level)
+
+
+def _by_type(items: list[dict], levels: dict) -> list[dict]:
+    by_type: dict[str, dict] = {}
+    for item in items:
+        t = item.get("type", "unknown")
+        row = by_type.setdefault(t, {"type": t, "active": 0, "disabled": 0, "red": 0, "yellow": 0, "green": 0})
+        if item.get("disabled"):
+            row["disabled"] += 1
+            continue
+        row["active"] += 1
+        level = levels.get(str(item.get("id")))
+        if level is not None:
+            row[("green", "yellow", "red")[level]] += 1
+    return sorted(by_type.values(), key=lambda r: -(r["active"] + r["disabled"]))
+
+
+def _health_by_type(client, group: str, kind: str, items: list[dict]) -> list[dict]:
+    """Items counted by type, with how many are red, yellow and green.
+
+    When the health metric cannot be read the counts by type are still worth
+    having: the three health columns are then None (unknown), never 0, and a
+    warning says why.
+    """
+    try:
+        metric = fetch_metric_health(client, group, kinds=(kind,))
+    except DryRunAbort:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- the counts are still worth showing
+        click.echo(
+            f"Warning: health could not be read ({str(exc)[:120] or type(exc).__name__}); "
+            "red, yellow and green are unknown.", err=True,
+        )
+        rows = _by_type(items, {})
+        for row in rows:
+            row.update(red=None, yellow=None, green=None)
+        return rows
+    return _by_type(items, _levels(metric, group, kind, items))
+
+
+def _print_by_type(rows: list[dict], use_table: bool) -> None:
+    click.echo(format_output(rows, table=use_table))
+    red = [r["red"] for r in rows]
+    click.echo(
+        f"\nTotal: {sum(r['active'] for r in rows)} active, {sum(r['disabled'] for r in rows)} disabled, "
+        + ("health unknown" if None in red else f"{sum(red)} red"),
+        err=True,
+    )
+
+
 @click.group("overview", help="Environment overview and summaries.")
 def overview_group():
     pass
 
 
 @overview_group.command("summary", help="Summarise all groups, nodes, sources, and destinations.")
-@click.option("--json", "as_json", is_flag=True, help="Output as JSON instead of text.")
-def overview_summary(as_json):
-    """Print a high-level summary of the entire Cribl environment."""
+@json_default_options
+def overview_summary(as_text, as_json):
+    """Summarise the whole environment: groups, nodes, sources, destinations.
+
+    Prints JSON; pass --text for the summary a person would read.
+    """
     try:
         client = get_client()
 
@@ -49,6 +116,38 @@ def overview_summary(as_json):
 
         # All nodes, across every product type
         nodes = list_all_nodes(client)
+
+        # Health of every group's sources and destinations, in two requests.
+        health_error = None
+        try:
+            metric = fetch_metric_health(client)
+        except DryRunAbort:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- the overview is still useful without health
+            metric = None
+            health_error = str(exc)[:200] or type(exc).__name__
+            click.echo(
+                f"Warning: health could not be read ({health_error}); no source or destination "
+                "is marked red below, which does not mean none is.", err=True,
+            )
+
+        # Every group's sources and destinations (search and outpost groups
+        # have none), read together: one after another, a deployment with a
+        # dozen groups took half a minute.
+        def read(task: tuple[str, str]) -> list[dict]:
+            gid, kind = task
+            resp = client.get(
+                f"/api/v1/m/{gid}/system/inputs" if kind == "inputs" else f"/api/v1/m/{gid}/system/outputs"
+            )
+            resp.raise_for_status()
+            return resp.json().get("items", [])
+
+        listed: dict[tuple[str, str], list[dict] | None] = {}  # None: could not be read
+        for task, items, err in map_concurrent(read, [
+            (g.get("id", "?"), kind) for g in groups if g.get("type", "stream") not in ("search", "outpost")
+            for kind in ("inputs", "outputs")
+        ]):
+            listed[task] = items if err is None else None
 
         # Build per-group detail
         group_details = []
@@ -68,39 +167,27 @@ def overview_summary(as_json):
             src_summary = None
             dst_summary = None
             if gtype not in ("search", "outpost"):
-                try:
-                    src_resp = client.get(f"/api/v1/m/{gid}/system/inputs")
-                    src_resp.raise_for_status()
-                    src_items = src_resp.json().get("items", [])
+                src_items = listed.get((gid, "inputs"))
+                if src_items is None:
+                    src_summary = {"error": "could not fetch"}
+                else:
                     src_summary = _count_by_type(src_items)
                     total_sources += src_summary["total"]
-                except Exception:
-                    src_summary = {"error": "could not fetch"}
 
-                try:
-                    dst_resp = client.get(f"/api/v1/m/{gid}/system/outputs")
-                    dst_resp.raise_for_status()
-                    dst_items = dst_resp.json().get("items", [])
+                dst_items = listed.get((gid, "outputs"))
+                if dst_items is None:
+                    dst_summary = {"error": "could not fetch"}
+                else:
                     dst_summary = _count_by_type(dst_items)
                     total_dests += dst_summary["total"]
-                except Exception:
-                    dst_summary = {"error": "could not fetch"}
 
             # Health of sources/dests
             src_red = 0
             dst_red = 0
             if src_summary and "error" not in src_summary:
-                for s in src_items:
-                    if not s.get("disabled"):
-                        st = s.get("status", {})
-                        if isinstance(st, dict) and st.get("health") == "Red":
-                            src_red += 1
+                src_red = _count_level(_levels(metric, gid, "source", src_items), src_items, 2)
             if dst_summary and "error" not in dst_summary:
-                for d in dst_items:
-                    if not d.get("disabled"):
-                        st = d.get("status", {})
-                        if isinstance(st, dict) and st.get("health") == "Red":
-                            dst_red += 1
+                dst_red = _count_level(_levels(metric, gid, "destination", dst_items), dst_items, 2)
 
             detail: dict = {
                 "group": gid,
@@ -124,13 +211,15 @@ def overview_summary(as_json):
 
             group_details.append(detail)
 
-        if as_json:
+        if not as_text:
             click.echo(format_output({
                 "groups": len(groups),
                 "total_nodes": len(nodes),
                 "healthy_nodes": sum(1 for n in nodes if n["status"] == "healthy"),
                 "total_sources": total_sources,
                 "total_destinations": total_dests,
+                # Present only when health could not be read: no *_red field below is meaningful then.
+                **({"health_error": health_error} if health_error else {}),
                 "details": group_details,
             }))
             return
@@ -182,36 +271,7 @@ def overview_sources(group, use_table):
         resp.raise_for_status()
         items = resp.json().get("items", [])
 
-        by_type: dict[str, dict] = {}
-        for s in items:
-            t = s.get("type", "unknown")
-            if t not in by_type:
-                by_type[t] = {"type": t, "active": 0, "disabled": 0, "red": 0, "green": 0}
-            if s.get("disabled"):
-                by_type[t]["disabled"] += 1
-            else:
-                by_type[t]["active"] += 1
-                status = s.get("status", {})
-                health = status.get("health", "") if isinstance(status, dict) else ""
-                if health == "Red":
-                    by_type[t]["red"] += 1
-                elif health == "Green":
-                    by_type[t]["green"] += 1
-
-        rows = sorted(by_type.values(), key=lambda r: -(r["active"] + r["disabled"]))
-        total_active = sum(r["active"] for r in rows)
-        total_disabled = sum(r["disabled"] for r in rows)
-        total_red = sum(r["red"] for r in rows)
-
-        if use_table:
-            click.echo(format_output(rows, table=True))
-        else:
-            click.echo(format_output(rows))
-
-        click.echo(
-            f"\nTotal: {total_active} active, {total_disabled} disabled, {total_red} red",
-            err=True,
-        )
+        _print_by_type(_health_by_type(client, g, "source", items), use_table)
     except Exception as e:
         handle_error(e)
 
@@ -230,35 +290,6 @@ def overview_destinations(group, use_table):
         resp.raise_for_status()
         items = resp.json().get("items", [])
 
-        by_type: dict[str, dict] = {}
-        for d in items:
-            t = d.get("type", "unknown")
-            if t not in by_type:
-                by_type[t] = {"type": t, "active": 0, "disabled": 0, "red": 0, "green": 0}
-            if d.get("disabled"):
-                by_type[t]["disabled"] += 1
-            else:
-                by_type[t]["active"] += 1
-                status = d.get("status", {})
-                health = status.get("health", "") if isinstance(status, dict) else ""
-                if health == "Red":
-                    by_type[t]["red"] += 1
-                elif health == "Green":
-                    by_type[t]["green"] += 1
-
-        rows = sorted(by_type.values(), key=lambda r: -(r["active"] + r["disabled"]))
-        total_active = sum(r["active"] for r in rows)
-        total_disabled = sum(r["disabled"] for r in rows)
-        total_red = sum(r["red"] for r in rows)
-
-        if use_table:
-            click.echo(format_output(rows, table=True))
-        else:
-            click.echo(format_output(rows))
-
-        click.echo(
-            f"\nTotal: {total_active} active, {total_disabled} disabled, {total_red} red",
-            err=True,
-        )
+        _print_by_type(_health_by_type(client, g, "destination", items), use_table)
     except Exception as e:
         handle_error(e)

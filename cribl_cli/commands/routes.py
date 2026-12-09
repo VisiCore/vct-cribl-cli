@@ -85,11 +85,12 @@ def routes_create(json_config, route_id, input_id, pipeline, output, filter_expr
       cribl routes create '{"id":"r1","filter":"true","pipeline":"main","output":"default"}' -g default
     """
     try:
+        parsed = parse_json(json_config, "route config") if json_config else None
         client = get_client()
         g = resolve_group(client, group, write=True)
 
         if json_config:
-            new_route = parse_json(json_config, "route config")
+            new_route = parsed
         else:
             new_route = {}
 
@@ -160,9 +161,9 @@ def routes_update(route_id, json_config, group):
     exactly as fetched.
     """
     try:
+        updates = parse_json(json_config, "route config")
         client = get_client()
         g = resolve_group(client, group, write=True)
-        updates = parse_json(json_config, "route config")
         data = update_route(client, g, route_id, updates)
         click.echo(format_output(data))
     except Exception as e:

@@ -15,6 +15,8 @@ from cribl_cli.utils.errors import DryRunAbort
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# POSTs that only read: sent under --dry-run like any GET.
+_READ_ONLY_POST_PATHS = ("/api/v1/system/metrics/query",)
 _RETRY_STATUS_CODES = frozenset({502, 503, 504})
 _MAX_RETRIES = 3
 DEFAULT_TIMEOUT = 30.0  # seconds per request; override with --timeout / CRIBL_TIMEOUT
@@ -73,7 +75,9 @@ class DryRunTransport(httpx.BaseTransport):
         self._transport = transport
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.method in _READ_METHODS:
+        if request.method in _READ_METHODS or (
+            request.method == "POST" and request.url.path in _READ_ONLY_POST_PATHS
+        ):
             sys.stderr.write(f"dry-run: {request.method} {request.url} (read, sent)\n")
             return self._transport.handle_request(request)
 

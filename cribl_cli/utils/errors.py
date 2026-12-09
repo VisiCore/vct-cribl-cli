@@ -48,6 +48,35 @@ def _extract_http_error_detail(err: Exception) -> dict | None:
     return None
 
 
+# What to try next, by HTTP status. Written for whoever (or whatever) reads the error.
+_HTTP_HINTS = {
+    401: "The credentials were rejected or have expired. Check the profile in use with `cribl config show`.",
+    403: "This API client is not allowed to do that. Check the role of the client id in use.",
+    404: "Nothing exists at that path. Check the id and the group (-g; `cribl workers list` lists groups), "
+         "or find the right path with `cribl api-spec search <words>`.",
+    429: "Rate limited by the API. Wait a little and retry.",
+}
+_HTTP_5XX_HINT = ("The Cribl API failed on its side; a retry may work. For a path that goes through "
+                  "a node (/w/<node>/...) the node may be unreachable.")
+
+
+def _http_status_line(err: Exception) -> tuple[str, int] | None:
+    """("HTTP 404 Not Found: GET <url>", 404) for an HTTP error response, else None."""
+    try:
+        import httpx
+    except ImportError:
+        return None
+    if not isinstance(err, httpx.HTTPStatusError) or err.response is None:
+        return None
+    resp = err.response
+    try:
+        where = f": {err.request.method} {err.request.url}"
+    except RuntimeError:  # no request attached to the error
+        where = ""
+    reason = f" {resp.reason_phrase}" if resp.reason_phrase else ""
+    return f"HTTP {resp.status_code}{reason}{where}", resp.status_code
+
+
 def _is_timeout(err: Exception) -> bool:
     try:
         import httpx
@@ -72,12 +101,17 @@ def handle_error(err: Exception) -> None:
             "hint": "The API did not answer in time. Raise the limit with the global "
                     "--timeout option (cribl --timeout 120 ...) or CRIBL_TIMEOUT.",
         }
+    elif (http := _http_status_line(err)) is not None:
+        line, status = http
+        payload = {"error": line, "status": status, **(_extract_http_error_detail(err) or {})}
+        # The API's own body often carries "status": "error", which replaces the
+        # number above; http_status is always the HTTP status code.
+        payload["http_status"] = status
+        hint = _HTTP_HINTS.get(status) or (_HTTP_5XX_HINT if status >= 500 else None)
+        if hint:
+            payload.setdefault("hint", hint)
     else:
-        detail = _extract_http_error_detail(err)
-        if detail:
-            payload = {"error": str(err), **detail}
-        else:
-            payload = {"error": str(err)}
+        payload = {"error": str(err)}
 
     sys.stderr.write(json.dumps(payload, indent=2) + "\n")
     sys.exit(1)

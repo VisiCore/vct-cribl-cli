@@ -63,3 +63,40 @@ def test_handle_error_generic_error(capsys):
     payload = json.loads(captured.err)
     assert payload["error"] == "something went wrong"
     assert "status" not in payload
+
+
+def test_handle_error_http_error_is_one_line_with_a_hint(capsys):
+    """An HTTP error names the request and says what to try, without httpx's boilerplate."""
+    import httpx
+
+    request = httpx.Request("GET", "https://cribl.example.com/api/v1/m/nope/system/inputs")
+    response = httpx.Response(404, json={"status": "error", "message": "Group nope not found"}, request=request)
+
+    with pytest.raises(SystemExit) as exc_info:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as err:
+            handle_error(err)
+
+    assert exc_info.value.code == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["error"] == "HTTP 404 Not Found: GET https://cribl.example.com/api/v1/m/nope/system/inputs"
+    assert payload["message"] == "Group nope not found"  # the API's own explanation is kept
+    assert payload["http_status"] == 404 and payload["status"] == "error"  # the body's own "status" wins
+    assert "api-spec search" in payload["hint"] and "-g" in payload["hint"]
+    assert "mozilla" not in json.dumps(payload)
+
+
+def test_handle_error_http_error_without_a_body(capsys):
+    import httpx
+
+    request = httpx.Request("POST", "https://cribl.example.com/api/v1/x")
+    err = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(502, request=request))
+
+    with pytest.raises(SystemExit):
+        handle_error(err)
+
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["status"] == payload["http_status"] == 502
+    assert payload["error"].startswith("HTTP 502 Bad Gateway: POST ")
+    assert "retry" in payload["hint"]

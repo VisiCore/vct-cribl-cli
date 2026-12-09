@@ -2,7 +2,6 @@
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![Tests: 162 passing](https://img.shields.io/badge/tests-162%20passing-brightgreen)
 
 Command-line interface for the Cribl Cloud REST API. Manage pipelines, routes,
 sources, destinations, Edge fleets, search, health monitoring, FinOps billing,
@@ -65,7 +64,7 @@ cribl --base-url https://your-org.cribl.cloud --client-id ... --client-secret ..
 cribl <command> <subcommand> [options]
 ```
 
-### Hand-written commands (29)
+### Hand-written commands (30)
 
 | Command | Description |
 |---|---|
@@ -98,22 +97,25 @@ cribl <command> <subcommand> [options]
 | `groups` | Export and import a whole worker group's or fleet's config |
 | `api` | Call any API endpoint with the CLI's auth (JSON or file body, upload, save to file) |
 | `api-spec` | Search the bundled API reference and see which endpoints have a command |
+| `commands` | This CLI's commands as data: what each one takes and whether it changes anything |
 
 <details>
 <summary><strong>Factory-generated commands (76)</strong> — standard CRUD (list, get, create, update, delete)</summary>
 
-`ai-settings`, `alert-history`, `alert-monitors`, `alert-silences`, `appscope`, `auth-settings`, `banners`,
-`certificates`, `collector-types`, `collectors`, `conditions`, `credentials`, `dashboard-categories`,
-`dashboards`, `dataset-provider-types`, `dataset-providers`, `dataset-rulesets`, `datasets`, `datatype-
-rulesets`, `datatypes`, `db-connections`, `dsd-connections`, `encryption-keys`, `event-breakers`, `executors`,
-`feature-flags`, `federated-search-engines`, `functions`, `git-settings`, `global-vars`, `grok`, `hmac-
-functions`, `iometrics`, `lake-datasets`, `lakehouse-config-profiles`, `lakehouse-dataset-access`, `lakehouse-
-monitors`, `lakehouse-shared-configs`, `licenses`, `local-search-engines`, `local-search-sources`, `lookups`,
-`macros`, `mcp-servers`, `mdt-devices`, `messages`, `notebook-templates`, `notification-targets`,
-`notifications`, `outposts`, `parquet-schemas`, `parsers`, `policies`, `private-keys`, `processes`, `profiler-
-captures`, `projects`, `protobuf-libs`, `provisioning-tokens`, `regex`, `roles`, `samples`, `saved-searches`,
-`schemas`, `scripts`, `sds-rules`, `sds-rulesets`, `secret-folders`, `secret-stores`, `secrets`, `storage-
-locations`, `subscriptions`, `teams`, `trust-policies`, `usage-groups`, `users`
+`ai-settings`, `alert-history`, `alert-monitors`, `alert-silences`, `appscope`, `auth-settings`,
+`banners`, `certificates`, `collector-types`, `collectors`, `conditions`, `credentials`,
+`dashboard-categories`, `dashboards`, `dataset-provider-types`, `dataset-providers`,
+`dataset-rulesets`, `datasets`, `datatype-rulesets`, `datatypes`, `db-connections`,
+`dsd-connections`, `encryption-keys`, `event-breakers`, `executors`, `feature-flags`,
+`federated-search-engines`, `functions`, `git-settings`, `global-vars`, `grok`, `hmac-functions`,
+`iometrics`, `lake-datasets`, `lakehouse-config-profiles`, `lakehouse-dataset-access`,
+`lakehouse-monitors`, `lakehouse-shared-configs`, `licenses`, `local-search-engines`,
+`local-search-sources`, `lookups`, `macros`, `mcp-servers`, `mdt-devices`, `messages`,
+`notebook-templates`, `notification-targets`, `notifications`, `outposts`, `parquet-schemas`,
+`parsers`, `policies`, `private-keys`, `processes`, `profiler-captures`, `projects`,
+`protobuf-libs`, `provisioning-tokens`, `regex`, `roles`, `samples`, `saved-searches`, `schemas`,
+`scripts`, `sds-rules`, `sds-rulesets`, `secret-folders`, `secret-stores`, `secrets`,
+`storage-locations`, `subscriptions`, `teams`, `trust-policies`, `usage-groups`, `users`
 
 </details>
 
@@ -139,7 +141,7 @@ cribl search run -q "dataset=='default_catch_all'" --earliest "-1h" --latest "no
 cribl edge nodes -f pi
 
 # Inspect a file on an edge node
-cribl edge fileinspect pi5-cribl /var/log/syslog -f pi
+cribl edge fileinspect pi5-cribl /var/log/syslog
 
 # Scan edge nodes for errors
 cribl edge errors -f pi
@@ -157,7 +159,7 @@ cribl health cpu -g defaultHybrid
 cribl ingest dashboard
 
 # FinOps consumption tracking
-cribl finops consumption
+cribl finops summary
 
 # Download and upload a lookup file
 cribl lookups download hosts.csv -g default -o hosts.csv
@@ -166,21 +168,54 @@ cribl lookups upload hosts.csv -g default
 # Events in per source over the last hour
 cribl metrics query -a 'sum("total.in_events").as("events_in")' -w '__worker_group=="default"' -s input -e 1h
 
-# Only the fields you need
-cribl sources list -g default --fields id,type
+# Only the fields you need (a.b reaches into nested objects)
+cribl sources list -g default --fields id,type,status.health
+
+# JSON from a file or stdin instead of the command line
+cribl pipelines create @pipeline.json -g default
 
 # Dry-run mode (reads run; the first write is printed and aborted)
-cribl --dry-run sources update my_src '{"description":"x"}' -g default
+cribl sources update my_src '{"description":"x"}' -g default --dry-run
+
+# Which command do I need, and does it change anything?
+cribl commands lookup
+cribl commands deploy --effect write
 ```
 
 ### Output formats
 
-All commands default to JSON output. Use `--table` for tabular output where supported.
+All commands default to JSON output on stdout; notes, warnings and errors go to
+stderr. Use `--table` for tabular output where supported, and `--text` on the
+report commands (`health report`, `health cpu`, `overview summary`,
+`ingest dashboard`, `finops summary`) for the version a person would read.
 
 ```bash
 cribl workers list --table
 cribl search results <job_id> --table
+cribl health report --text
 ```
+
+## Using it from an AI agent
+
+The CLI is built to be driven by an agent as well as by hand:
+
+- **Discover commands without reading the docs:** `cribl commands` lists every
+  command; `cribl commands <word>...` returns the matching ones with their
+  arguments, options and `effect` (`read`, `write`, `local` or `any`), plus
+  `confirm` when `--yes` is required.
+- **Everything is JSON** on stdout, including errors (stderr, exit code 1, with
+  `http_status` and a `hint` for HTTP failures). `--fields` trims the output.
+- **Writes can be previewed:** add `--dry-run` anywhere on the command line.
+  Commands that change live systems (`version deploy`, `workers deploy`,
+  `workers rm`, `system restart|reload|upgrade`, `apps uninstall`,
+  `groups import --deploy`) refuse to run without `--yes`.
+- **No endpoint is out of reach:** `cribl api-spec search <words>` finds any API
+  endpoint and prints the `cribl api` call for it.
+- **Operator playbooks** (triage unhealthy sources and destinations, change
+  config safely, investigate a node) are in
+  [`skills/cribl-cli/SKILL.md`](skills/cribl-cli/SKILL.md). To make it available
+  to Claude Code in every project:
+  `ln -s "$PWD/skills/cribl-cli" ~/.claude/skills/cribl-cli`
 
 ## Development
 
@@ -247,7 +282,9 @@ Contributions are welcome! Here's how to get started:
 - All new commands should have corresponding unit tests
 - Follow existing code patterns — use the command factory for standard CRUD, hand-written commands for anything with special logic
 - Keep `--table` output support for any command that returns lists
-- Run `pytest` before submitting — all 138 tests must pass
+- Run `pytest` before submitting — the whole suite must pass
+- A new command needs help text and an effect (`read`/`write`/…) in `commands/catalog.py`; the tests say what is missing
+- After adding or removing a command, run `python scripts/update_docs.py` to refresh the command lists
 - Do not commit credentials, `.env` files, or `~/.criblrc` profiles
 
 ### Reporting issues

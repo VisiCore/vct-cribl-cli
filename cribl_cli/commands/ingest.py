@@ -1,7 +1,6 @@
 """Daily ingest dashboard — replicates the Workspace Home 'Daily Ingest' panels."""
 from __future__ import annotations
 
-import json as _json
 import math
 import time
 from typing import Any
@@ -10,8 +9,9 @@ import click
 
 from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.metrics import query_metrics
-from cribl_cli.output.formatter import format_output
+from cribl_cli.output.formatter import format_output, json_default_options
 from cribl_cli.utils.errors import handle_error
+from cribl_cli.utils.validation import parse_json
 
 
 # ---------------------------------------------------------------------------
@@ -126,9 +126,9 @@ def ingest_group():
 
 @ingest_group.command("dashboard", help="Show Daily Ingest dashboard (replicates Workspace Home panels).")
 @click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24).")
-@click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
+@json_default_options
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
-def ingest_dashboard(hours, as_json, use_table):
+def ingest_dashboard(hours, as_text, as_json, use_table):
     """Replicate the Daily Ingest dashboard panels from Workspace Home."""
     try:
         client = get_client()
@@ -198,8 +198,8 @@ def ingest_dashboard(hours, as_json, use_table):
             },
         }
 
-        if as_json:
-            click.echo(_json.dumps(report, indent=2))
+        if not (as_text or use_table):
+            click.echo(format_output(report))
             return
 
         if use_table:
@@ -267,13 +267,11 @@ def ingest_dashboard(hours, as_json, use_table):
 @click.argument("json_body")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def ingest_query(json_body, use_table):
-    """Submit a raw metric query. JSON_BODY is the query payload as a JSON string."""
+    """Submit a raw metric query. JSON_BODY is the query payload: inline JSON, @FILE, or @- for stdin."""
     try:
+        payload = parse_json(json_body, "query")
         client = get_client()
-        payload = _json.loads(json_body)
         data = query_metrics(client, payload)
         click.echo(format_output(data, table=use_table))
-    except _json.JSONDecodeError as e:
-        raise click.BadParameter(f"Invalid JSON: {e}") from e
     except Exception as e:
         handle_error(e)

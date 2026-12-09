@@ -12,7 +12,7 @@ from cribl_cli.commands.registry import CommandRegistration
 from cribl_cli.output.formatter import format_output
 from cribl_cli.utils.errors import handle_error
 from cribl_cli.utils.unwrap import unwrap_item
-from cribl_cli.utils.validation import merge_update, parse_json
+from cribl_cli.utils.validation import JSON_ARG_HELP, merge_update, parse_json
 
 
 def _singular(name: str) -> str:
@@ -71,17 +71,20 @@ def register_crud_command(parent: click.Group, reg: CommandRegistration) -> None
                 handle_error(e)
 
     if "create" in reg.operations:
-        @group_cmd.command(name="create", help=f"Create a {_label(singular)}.")
+        @group_cmd.command(
+            name="create",
+            help=f"Create a {_label(singular)} from JSON_CONFIG ({JSON_ARG_HELP}).",
+        )
         @click.argument("json_config")
         @_scope_options(scope)
         @click.pass_context
         def create_cmd(ctx: click.Context, json_config: str, **kwargs: Any) -> None:
             try:
+                body = parse_json(json_config, label)
                 client = get_client()
                 group = resolve_group_for_scope(
                     client, scope, kwargs.get("group") or kwargs.get("lake"), write=True
                 )
-                body = parse_json(json_config, label)
                 data = endpoints.create(client, group, body, pack=kwargs.get("pack"))
                 click.echo(format_output(data))
             except Exception as e:
@@ -92,6 +95,7 @@ def register_crud_command(parent: click.Group, reg: CommandRegistration) -> None
             ctx: click.Context, json_config: str, id: str | None = None, **kwargs: Any
         ) -> None:
             try:
+                updates = parse_json(json_config, label)
                 client = get_client()
                 group = resolve_group_for_scope(
                     client, scope, kwargs.get("group") or kwargs.get("lake"), write=True
@@ -100,7 +104,6 @@ def register_crud_command(parent: click.Group, reg: CommandRegistration) -> None
                 # Merge-on-update: fetch existing, strip server fields, merge
                 existing = endpoints.get(client, group, id, pack=pack)
                 existing = unwrap_item(existing)
-                updates = parse_json(json_config, label)
                 merged = merge_update(existing, updates)
                 data = endpoints.update(client, group, id, merged, pack=pack)
                 click.echo(format_output(data))
@@ -118,7 +121,7 @@ def register_crud_command(parent: click.Group, reg: CommandRegistration) -> None
         group_cmd.command(
             name="update",
             help=f"Update a {_label(singular)} by merging JSON_CONFIG into it "
-                 "(fields you do not pass are kept).",
+                 f"(fields you do not pass are kept). JSON_CONFIG is {JSON_ARG_HELP}.",
         )(update_cmd)
 
     if "delete" in reg.operations:

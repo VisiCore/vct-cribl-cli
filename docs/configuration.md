@@ -110,7 +110,13 @@ If `auth_type` is not explicitly set:
 
 ## Global flags
 
-Every command supports these root-level options:
+Every command supports these root-level options. They may be written before
+the command or after it (`cribl sources list -g default --timeout 120`); where a
+subcommand has an option of the same name (`search run --timeout`,
+`config set -p`, `workers add --dry-run`), the subcommand's own option is used.
+Such an option written between a group and the subcommand
+(`cribl config -p prod show`) is ambiguous and is refused: put it before the
+first command for the global one, or after the subcommand for its own.
 
 | Flag | Description |
 |---|---|
@@ -121,6 +127,7 @@ Every command supports these root-level options:
 | `--verbose` | Log HTTP requests to stderr |
 | `--timeout <seconds>` | Seconds to wait for each API request (default: 30; env `CRIBL_TIMEOUT`). Raise it for slow nodes, e.g. `cribl --timeout 120 health cpu` |
 | `--dry-run` | Preview mode — runs reads, logs the first write and aborts before sending it |
+| `--fields a,b.c` | Keep only these fields in the output; a dotted name reaches into nested objects and lists (`id,status.health`) |
 | `-h, --help` | Show help |
 
 ### Dry-run mode

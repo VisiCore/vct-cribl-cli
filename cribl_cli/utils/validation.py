@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json as json_mod
+import sys
+from pathlib import Path
+from typing import Any
 
 
 def parse_port(value: str, label: str = "port") -> int:
@@ -15,11 +18,37 @@ def parse_port(value: str, label: str = "port") -> int:
     return port
 
 
-def parse_json(value: str, label: str = "JSON") -> dict:
+#: How a JSON argument may be given; reused in help text.
+JSON_ARG_HELP = "inline JSON, @FILE to read a file, or @- to read stdin"
+
+
+def parse_json(value: str, label: str = "JSON") -> Any:
+    """Parse a JSON argument: inline JSON, ``@FILE`` or ``@-`` for stdin.
+
+    Every command that takes JSON goes through here, so a large body never has
+    to be shell-quoted: write it to a file and pass ``@body.json``, or pipe it
+    in and pass ``@-``. Any problem is a ``ValueError`` naming where the JSON
+    came from.
+    """
+    text, source = value, None
+    if isinstance(value, str) and value.startswith("@"):  # JSON itself never starts with "@"
+        name = value[1:]
+        if name == "-":
+            text, source = sys.stdin.read(), "stdin"
+        else:
+            try:
+                text = Path(name).expanduser().read_text()
+            except (OSError, UnicodeDecodeError) as exc:
+                reason = getattr(exc, "strerror", None) or str(exc)
+                raise ValueError(f"Cannot read {label} from {name}: {reason}") from exc
+            source = name
+        if not text.strip():
+            raise ValueError(f"Invalid {label}: {source} is empty")
     try:
-        return json_mod.loads(value)
+        return json_mod.loads(text)
     except json_mod.JSONDecodeError as e:
-        raise ValueError(f"Invalid {label}: {e}")
+        where = f" (from {source})" if source else ""
+        raise ValueError(f"Invalid {label}{where}: {e}")
 
 
 # Server-computed fields that must not be sent back on an update.

@@ -16,8 +16,8 @@ def profiler_group():
 
 
 @profiler_group.command("get", help="Get profiler status.")
-@click.option("-g", "--group", default=None)
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def profiler_get(group, use_table):
     try:
         client = get_client()
