@@ -15,7 +15,7 @@ def alerts_group():
 
 @alerts_group.command("list")
 @click.option("-g", "--group", default="default_search", help="Search group.")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 @click.option("--all", "show_all", is_flag=True, help="Include non-scheduled saved searches.")
 def alerts_list(group, use_table, show_all):
     """List alerts (saved searches with schedules enabled)."""

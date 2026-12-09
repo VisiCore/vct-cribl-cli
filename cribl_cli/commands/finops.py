@@ -1,7 +1,6 @@
 """FinOps commands — credit consumption tracking and license utilization."""
 from __future__ import annotations
 
-import json as _json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -9,7 +8,7 @@ import click
 
 from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.license_usage import get_license_usage
-from cribl_cli.output.formatter import format_output
+from cribl_cli.output.formatter import format_output, json_default_options
 from cribl_cli.utils.errors import handle_error
 
 
@@ -131,10 +130,13 @@ def finops_group():
 
 
 @finops_group.command("summary", help="Annual consumption summary with on-track/over/under status.")
-@click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
+@json_default_options
 @click.option("--table", "use_table", is_flag=True, help="Output monthly breakdown as table.")
-def finops_summary(as_json, use_table):
-    """Show license consumption tracking — projected annual usage vs quota."""
+def finops_summary(as_text, as_json, use_table):
+    """Show license consumption tracking — projected annual usage vs quota.
+
+    Prints JSON; pass --text for a report or --table for the monthly breakdown.
+    """
     try:
         client = get_client()
         quota = _get_license_quota(client)
@@ -143,13 +145,13 @@ def finops_summary(as_json, use_table):
         summary = _build_summary(items, quota)
 
         if not summary:
-            if as_json:
-                click.echo(_json.dumps({}, indent=2))
+            if not (as_text or use_table):
+                click.echo(format_output({}))
             click.echo("No license usage data returned for this environment.", err=True)
             return
 
-        if as_json:
-            click.echo(_json.dumps(summary, indent=2))
+        if not (as_text or use_table):
+            click.echo(format_output(summary))
             return
 
         if use_table:

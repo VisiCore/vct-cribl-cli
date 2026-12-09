@@ -21,6 +21,7 @@ from cribl_cli.api.endpoints.apps import (
     upgrade_app,
 )
 from cribl_cli.output.formatter import format_output
+from cribl_cli.utils.confirm import require_yes
 from cribl_cli.utils.errors import handle_error
 from cribl_cli.utils.unwrap import unwrap_item
 from cribl_cli.utils.validation import parse_json
@@ -64,7 +65,10 @@ def apps_get(app_id, use_table):
 def apps_check(source, spec):
     """Preview what a package would install (policies, proxies, backend) without installing it.
 
-    SOURCE is a local .tgz/.crbl path, an https:// URL, or git+<repo>.
+    SOURCE is a local .tgz/.crbl path, an https:// URL, or git+<repo>. A URL
+    or git reference is only inspected. A local file is uploaded to the
+    workspace first (staged, as `apps install` does), which is a write: under
+    --dry-run the upload is shown and nothing is checked.
     """
     try:
         client = get_client()
@@ -105,17 +109,22 @@ def apps_upgrade(app_id, source, spec, minor):
 
 @apps_group.command("uninstall")
 @click.argument("app_id")
-@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
+@click.option("--yes", "-y", is_flag=True, help="Confirm. Required to proceed.")
 def apps_uninstall(app_id, yes):
-    """Uninstall an app. This removes its KV store data and cannot be undone."""
+    """Uninstall an app. This removes its KV store data and cannot be undone.
+
+    Requires --yes; without it nothing is sent and the exit code is 1.
+    Preview with --dry-run.
+    """
+    require_yes(
+        yes,
+        f"This will uninstall app '{app_id}' and delete its KV store data. It cannot be undone.\n"
+        f"Pass --yes to confirm, or preview with: cribl --dry-run apps uninstall {app_id}",
+    )
     try:
-        if not yes:
-            click.confirm(f"Uninstall app '{app_id}'? This cannot be undone.", abort=True)
         client = get_client()
         data = uninstall_app(client, app_id)
         click.echo(format_output(data))
-    except click.Abort:
-        click.echo("Aborted.")
     except Exception as e:
         handle_error(e)
 
@@ -191,8 +200,8 @@ def apps_policies(app_id):
 def apps_invoke(app_id, endpoint, method, body, query, raw):
     """Call one of an app's deployed backend endpoints and print the response."""
     try:
-        client = get_client()
         parsed_body = parse_json(body, "body") if body else None
+        client = get_client()
         params = []  # list of pairs: a key may repeat (e.g. two filter= params)
         for item in query:
             if "=" not in item:

@@ -30,7 +30,7 @@ cribl workers deploy pi --yes
 cribl workers add defaultHybrid --token $AUTH_TOKEN --port 9001
 
 # Remove a Docker worker
-cribl workers rm cribl-defaultHybrid-abcdef
+cribl workers rm cribl-defaultHybrid-abcdef --yes
 ```
 
 ## Source and destination management
@@ -95,7 +95,7 @@ cribl search jobs --table
 cribl search results <job_id> --table
 
 # List saved searches
-cribl search saved --table
+cribl saved-searches list --table
 ```
 
 ## Notebooks
@@ -148,11 +148,11 @@ cribl edge metrics pi5-cribl -d 4h --summary --table
 ## Environment overview
 
 ```bash
-# Full environment summary (text)
+# Full environment summary (JSON)
 cribl overview summary
 
-# JSON output for scripting
-cribl overview summary --json
+# The same as a report to read
+cribl overview summary --text
 
 # Source breakdown by type
 cribl overview sources -g defaultHybrid --table
@@ -164,20 +164,32 @@ cribl overview destinations -g pi --table
 ## Health checks
 
 ```bash
-# Comprehensive health report (nodes, alerts, versions, errors)
+# Comprehensive health report (nodes, alerts, versions, config status, errors) as JSON
 cribl health report
 
-# JSON output for scripting
-cribl health report --json
+# The same as a report to read
+cribl health report --text
 
 # Scope to one group, skip error scanning for speed
 cribl health report -g default --skip-errors
 
-# Show unhealthy sources and destinations
+# Just the headline numbers
+cribl health report --skip-errors --fields summary
+
+# Is anything uncommitted, committed but not deployed, or running an old config?
+cribl health report --skip-errors --fields config_status
+
+# What is unhealthy anywhere? (sources, destinations, scheduled collectors; JSON)
+cribl health check
+
+# One group, as a table
 cribl health check -g pi --table
 
 # Show all items (including healthy)
 cribl health check -g pi --table --all
+
+# Counts per group, and a non-zero exit code for scripts (2 unhealthy, 3 no data or only part of it)
+cribl health check --summary --fail-on-unhealthy
 ```
 
 ## Ingest monitoring
@@ -186,8 +198,8 @@ cribl health check -g pi --table --all
 # Daily ingest dashboard (last 24h)
 cribl ingest dashboard
 
-# Ingest over the last 48 hours as JSON
-cribl ingest dashboard --hours 48 --json
+# Ingest over the last 48 hours, as a report to read
+cribl ingest dashboard --hours 48 --text
 
 # Table breakdown by source (Stream, Edge, Search)
 cribl ingest dashboard --table
@@ -218,8 +230,8 @@ cribl billing invoices
 # Annual consumption summary with on-track/over status
 cribl finops summary
 
-# JSON output for dashboards or alerting
-cribl finops summary --json
+# The same as a report to read
+cribl finops summary --text
 
 # Monthly breakdown as table
 cribl finops summary --table
@@ -240,8 +252,8 @@ cribl health cpu
 # Lower threshold, longer window
 cribl health cpu --hours 48 --threshold 60
 
-# Scope to a specific group
-cribl health cpu -g defaultHybrid --json
+# Scope to a specific group, as a report to read
+cribl health cpu -g defaultHybrid --text
 ```
 
 ## Version control
@@ -318,7 +330,7 @@ cribl packs list -g default --table
 ### Health & Troubleshooting
 
 ```bash
-# What sources or destinations are unhealthy?
+# What sources, destinations or collectors are unhealthy, on which nodes, and why?
 cribl health check -g default --table
 
 # Show everything (healthy + unhealthy)
@@ -344,13 +356,13 @@ cribl users list --table
 cribl roles list --table
 
 # What credentials are configured?
-cribl credentials list -g default --table
+cribl credentials list --table
 
 # Are there uncommitted changes?
 cribl version status -g default
 
 # What git settings are in place?
-cribl git-settings list -g default
+cribl git-settings get
 ```
 
 ### Capacity & Licensing
@@ -360,7 +372,7 @@ cribl git-settings list -g default
 cribl licenses list
 
 # Check system metrics (throughput, events/sec)
-cribl metrics query -g default -m total
+cribl metrics query -a 'sum("total.in_events").as("events_in")' -w '__worker_group=="default"' -e 1h
 
 # What jobs are currently running?
 cribl jobs list --table

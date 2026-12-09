@@ -17,8 +17,8 @@ def kms_group():
 
 
 @kms_group.command("config", help="Get KMS configuration.")
-@click.option("-g", "--group", default=None)
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def kms_config(group, use_table):
     try:
         client = get_client()
@@ -31,12 +31,12 @@ def kms_config(group, use_table):
 
 @kms_group.command("update", help="Update KMS configuration.")
 @click.argument("json_config")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 def kms_update(json_config, group):
     try:
+        body = parse_json(json_config, "KMS config")
         client = get_client()
         g = resolve_group(client, group, write=True)
-        body = parse_json(json_config, "KMS config")
         data = update_kms_config(client, g, body)
         click.echo(format_output(data))
     except Exception as e:
@@ -44,8 +44,8 @@ def kms_update(json_config, group):
 
 
 @kms_group.command("health", help="Get KMS health status.")
-@click.option("-g", "--group", default=None)
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def kms_health(group, use_table):
     try:
         client = get_client()

@@ -26,10 +26,10 @@ def pipelines_group():
 
 
 @pipelines_group.command("list")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 @_PACK_OPT
 @click.option("--no-packs", is_flag=True, help="Leave out the pack entries (ids starting 'pack:').")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def pipelines_list(group, pack, no_packs, use_table):
     """List pipelines. The API also returns one entry per installed pack
     (id 'pack:<name>'); use --no-packs to list standalone pipelines only."""
@@ -47,10 +47,11 @@ def pipelines_list(group, pack, no_packs, use_table):
 
 @pipelines_group.command("get")
 @click.argument("pipeline_id")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 @_PACK_OPT
-@click.option("--table", "use_table", is_flag=True)
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def pipelines_get(pipeline_id, group, pack, use_table):
+    """Show one pipeline with its functions (use --pack for a pipeline inside a pack)."""
     try:
         client = get_client()
         g = resolve_group(client, group)
@@ -63,13 +64,18 @@ def pipelines_get(pipeline_id, group, pack, use_table):
 
 @pipelines_group.command("create")
 @click.argument("json_config")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 @_PACK_OPT
 def pipelines_create(json_config, group, pack):
+    """Create a pipeline from JSON_CONFIG (inline JSON, @FILE, or @- for stdin).
+
+    JSON_CONFIG is the whole pipeline: {"id": ..., "conf": {"functions": [...]}}.
+    Staged on the leader until committed and deployed; preview with --dry-run.
+    """
     try:
+        body = parse_json(json_config, "pipeline config")
         client = get_client()
         g = resolve_group(client, group, write=True)
-        body = parse_json(json_config, "pipeline config")
         data = create_pipeline(client, g, body, pack=pack)
         click.echo(format_output(data))
     except Exception as e:
@@ -79,7 +85,7 @@ def pipelines_create(json_config, group, pack):
 @pipelines_group.command("update")
 @click.argument("pipeline_id")
 @click.argument("json_config")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 @_PACK_OPT
 def pipelines_update(pipeline_id, json_config, group, pack):
     """Update a pipeline by merging JSON_CONFIG into it.
@@ -89,11 +95,11 @@ def pipelines_update(pipeline_id, json_config, group, pack):
     leaves the other conf fields alone). Preview with: cribl --dry-run ...
     """
     try:
+        updates = parse_json(json_config, "pipeline config")
         client = get_client()
         g = resolve_group(client, group, write=True)
         existing = get_pipeline(client, g, pipeline_id, pack=pack)
         existing = unwrap_item(existing)
-        updates = parse_json(json_config, "pipeline config")
         merged = merge_update(existing, updates)
         data = update_pipeline(client, g, pipeline_id, merged, pack=pack)
         click.echo(format_output(data))
@@ -103,9 +109,10 @@ def pipelines_update(pipeline_id, json_config, group, pack):
 
 @pipelines_group.command("delete")
 @click.argument("pipeline_id")
-@click.option("-g", "--group", default=None)
+@click.option("-g", "--group", default=None, help="Worker group or Edge fleet (reads default to the first group; writes require it).")
 @_PACK_OPT
 def pipelines_delete(pipeline_id, group, pack):
+    """Delete a pipeline. Staged until committed and deployed; preview with --dry-run."""
     try:
         client = get_client()
         g = resolve_group(client, group, write=True)

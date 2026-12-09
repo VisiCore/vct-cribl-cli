@@ -1,12 +1,9 @@
-"""Health check command — surfaces Red/Yellow sources and destinations."""
+"""Health commands: unhealthy sources, destinations and collectors; the full report; CPU spikes."""
 from __future__ import annotations
 
-import json as _json
 import re
 import sys
-from collections import Counter
 import time as _time
-from urllib.parse import quote
 from datetime import datetime, timezone
 
 import click
@@ -21,279 +18,24 @@ from cribl_cli.api.endpoints.edge_nodes import (
     search_worker_log,
 )
 from cribl_cli.api.endpoints.system import get_system_info
-from cribl_cli.api.endpoints.version import get_version_status
+from cribl_cli.api.endpoints.version import get_version_info, get_version_status
 from cribl_cli.api.endpoints.workers import list_all_nodes, list_worker_groups
-from cribl_cli.output.formatter import format_output
+from cribl_cli.output.formatter import format_output, json_default_options
 from cribl_cli.utils.concurrency import map_concurrent
-from cribl_cli.utils.errors import handle_error
-from cribl_cli.utils.group_resolver import resolve_group
+from cribl_cli.utils.errors import DryRunAbort, handle_error
+from cribl_cli.utils.io_health import METRIC_WINDOW_S, NODE_DETAIL_MAX, check_groups
 from cribl_cli.utils.units import format_bytes as _format_bytes
 
 
-@click.group("health", help="Check health of sources, destinations, and system.")
+@click.group("health", help="Check health of sources, destinations, collectors, and nodes.")
 def health_group():
     pass
 
 
-# Group types that are not Stream worker groups or Edge fleets.
+# Search and outpost groups are not Stream worker groups or Edge fleets: they
+# have no sources or destinations of their own.
 _NON_FLEET_TYPES = ("search", "outpost")
-
-
-def _check_items(client, url: str, label: str) -> list[dict]:
-    resp = client.get(url)
-    resp.raise_for_status()
-    data = resp.json()
-    items = data.get("items", [])
-    problems = []
-    for item in items:
-        if item.get("disabled"):
-            continue
-        status = item.get("status", {})
-        if not isinstance(status, dict):
-            continue
-        health = status.get("health", "")
-        if health in ("Red", "Yellow", "Error"):
-            metrics = status.get("metrics", {})
-            problems.append({
-                "id": item.get("id", "?"),
-                "type": item.get("type", "?"),
-                "health": health,
-                "message": status.get("message", ""),
-                "metrics": {k: v for k, v in metrics.items() if v} if metrics else {},
-            })
-    return problems
-
-
-UNHEALTHY = ("Red", "Yellow", "Error")
-_KINDS = (("source", "system/inputs"), ("destination", "system/outputs"))
-# Above this many nodes the per-node breakdown is skipped unless asked for:
-# it costs two requests per node.
-_NODE_DETAIL_MAX = 20
-
-
-def _health_of(item: dict) -> str:
-    status = item.get("status")
-    return status.get("health", "") if isinstance(status, dict) else ""
-
-
-def _effective_health(item: dict) -> str:
-    """An item's health for a group that has connected nodes.
-
-    The "Default" destination is only a pointer to another one and has no
-    status of its own; the UI counts it as healthy, so it is Green here too.
-    """
-    health = _health_of(item)
-    if not health and item.get("type") == "default":
-        return "Green"
-    return health
-
-
-_INIT_BOILERPLATE = (
-    ", please check your configuration, or ensure that your Worker is on the same version as the Leader"
-)
-
-
-def _error_text(error) -> str:
-    """Flatten a status ``error`` object into one line: message, cause, hint."""
-    if not isinstance(error, dict):
-        return str(error) if error else ""
-    msg = str(error.get("message") or "")
-    # Drop Cribl's generic advice; the cause that follows is the useful part.
-    msg = msg.replace(_INIT_BOILERPLATE, "")
-    details = error.get("details")
-    inner = details.get("error") if isinstance(details, dict) else None
-    cause = str((inner.get("message") if isinstance(inner, dict) else inner) or "")
-    hint = str(inner.get("hint") or "") if isinstance(inner, dict) else ""
-    # Skip a cause the message already quotes ("Initialization error: bind EACCES ...").
-    text = msg if (not cause or cause in msg) else (f"{msg}: {cause}" if msg else cause)
-    return f"{text} ({hint})" if hint else text
-
-
-def _status_reason(status) -> str:
-    """Why an input/output is unhealthy, from a node's own status.
-
-    The reason is either on the item itself (``status.error``) or on one of its
-    parts under ``status.metrics.items`` — a listener such as "UDP 0.0.0.0:514"
-    or a downstream host such as "splunk.example.com:9997".
-    """
-    if not isinstance(status, dict):
-        return ""
-    reasons: list[str] = []
-    own = _error_text(status.get("error"))
-    if own:
-        reasons.append(own)
-    metrics = status.get("metrics")
-    parts = metrics.get("items") if isinstance(metrics, dict) else None
-    for part in parts if isinstance(parts, list) else []:
-        sub = part.get("status") if isinstance(part, dict) else None
-        if not isinstance(sub, dict) or sub.get("health") not in UNHEALTHY:
-            continue
-        name = " ".join(str(part[k]) for k in ("name", "address") if part.get(k)) or "part"
-        text = _error_text(sub.get("error")) or sub["health"]
-        reasons.append(f"{name}: {text}")
-    if not reasons:
-        # No error recorded (typical for Yellow): fall back to parts that have
-        # counted send errors, e.g. one endpoint of a load-balanced destination.
-        for part in parts if isinstance(parts, list) else []:
-            sub = part.get("status") if isinstance(part, dict) else None
-            sub_metrics = sub.get("metrics") if isinstance(sub, dict) else None
-            count = sub_metrics.get("errorCount") if isinstance(sub_metrics, dict) else None
-            if count:
-                reasons.append(f"{part.get('name', 'part')}: {count} send error(s)")
-    return "; ".join(reasons)[:300]
-
-
-def _per_node_health(client, nodes: list[dict], path: str) -> tuple[dict, list[str]]:
-    """Ask each node for its own view of the group's inputs or outputs.
-
-    The leader's list reports the worst health across nodes, but not which
-    nodes and not why; the node's own status has both. Returns
-    ``({item_id: {hostname: {"health", "reason"}}}, [unreadable hostnames])``.
-    """
-    def fetch(node):
-        resp = client.get(f"/api/v1/w/{quote(node['id'], safe='')}/{path}")
-        resp.raise_for_status()
-        return resp.json().get("items", [])
-
-    by_item: dict[str, dict[str, str]] = {}
-    unreachable: list[str] = []
-    for node, items, err in map_concurrent(fetch, nodes):
-        host = node["hostname"] or node["id"]
-        if err is not None:
-            unreachable.append(host)
-            continue
-        for item in items:
-            if isinstance(item, dict) and not item.get("disabled"):
-                by_item.setdefault(item.get("id", "?"), {})[host] = {
-                    "health": _health_of(item) or "?",
-                    "reason": _status_reason(item.get("status")),
-                }
-    return by_item, unreachable
-
-
-def check_group(client, group: str, nodes: list[dict], *, node_detail: bool | None = None) -> dict:
-    """Check one group's sources and destinations.
-
-    Returns ``{group, nodes, healthy, summary, unhealthy, items, warnings}``.
-    With no connected nodes nothing is running the config, so the leader's
-    statuses are placeholders (the UI shows these as "No Metrics"): they are
-    counted as ``no_metrics`` and ``healthy`` is None rather than True.
-
-    ``node_detail``: None = per-node breakdown for groups up to
-    ``_NODE_DETAIL_MAX`` nodes, True = always, False = never.
-    """
-    has_nodes = len(nodes) > 0
-    warnings: list[str] = []
-    if not has_nodes:
-        warnings.append(
-            f"Group '{group}' has no connected nodes, so nothing is running this config. "
-            "Its sources and destinations have no health data (the UI shows them as "
-            "\"No Metrics\"); this is not a healthy result."
-        )
-
-    summary: dict[str, dict[str, int]] = {}
-    unhealthy: list[dict] = []
-    all_items: list[dict] = []
-    fetched: dict[str, list[dict]] = {}
-    for kind, path in _KINDS:
-        resp = client.get(f"/api/v1/m/{group}/{path}")
-        resp.raise_for_status()
-        items = [i for i in resp.json().get("items", []) if isinstance(i, dict)]
-        fetched[kind] = items
-        counts = {"total": len(items), "disabled": 0, "healthy": 0, "warning": 0, "critical": 0, "no_metrics": 0}
-        for item in items:
-            if item.get("disabled"):
-                counts["disabled"] += 1
-                continue
-            health = _effective_health(item) if has_nodes else ""
-            if health == "Green":
-                counts["healthy"] += 1
-            elif health == "Yellow":
-                counts["warning"] += 1
-            elif health in ("Red", "Error"):
-                counts["critical"] += 1
-            else:
-                counts["no_metrics"] += 1
-            status = item.get("status") if isinstance(item.get("status"), dict) else {}
-            row = {
-                "group": group,
-                "kind": kind,
-                "id": item.get("id", "?"),
-                "type": item.get("type", "?"),
-                "health": health or "No Metrics",
-            }
-            all_items.append(row)
-            if health in UNHEALTHY:
-                metrics = status.get("metrics") or {}
-                unhealthy.append({
-                    **row,
-                    "message": status.get("message", ""),
-                    "metrics": {k: v for k, v in metrics.items() if v},
-                })
-        summary[f"{kind}s"] = counts
-
-    # Saved collectors: the UI lists them with sources, always as "No Metrics"
-    # (they run as jobs and have no standing health).
-    try:
-        resp = client.get(f"/api/v1/m/{group}/lib/jobs")
-        resp.raise_for_status()
-        jobs = resp.json().get("items", [])
-        summary["collectors"] = {"total": sum(1 for j in jobs if isinstance(j, dict) and j.get("type") == "collection")}
-    except Exception:  # noqa: BLE001 -- informational only (fleets have none)
-        summary["collectors"] = {"total": 0}
-
-    # Which nodes is each problem on? (worst-of-all-nodes alone cannot say.)
-    if unhealthy and has_nodes:
-        if node_detail is False:
-            pass
-        elif node_detail is None and len(nodes) > _NODE_DETAIL_MAX:
-            warnings.append(
-                f"Per-node breakdown skipped: '{group}' has {len(nodes)} nodes "
-                f"(limit {_NODE_DETAIL_MAX}). Pass --by-node to fetch it anyway."
-            )
-        else:
-            _attach_node_detail(client, nodes, unhealthy, warnings)
-
-    return {
-        "group": group,
-        "nodes": len(nodes),
-        "healthy": (not unhealthy) if has_nodes else None,
-        "summary": summary,
-        "unhealthy": unhealthy,
-        "items": all_items,
-        "warnings": warnings,
-    }
-
-
-def _attach_node_detail(client, nodes: list[dict], unhealthy: list[dict], warnings: list[str]) -> None:
-    unreachable: set[str] = set()
-    for kind, path in _KINDS:
-        rows = [r for r in unhealthy if r["kind"] == kind]
-        if not rows:
-            continue
-        by_item, failed = _per_node_health(client, nodes, path)
-        unreachable.update(failed)
-        for row in rows:
-            per_node = by_item.get(row["id"], {})
-            affected = sorted(h for h, v in per_node.items() if v["health"] in UNHEALTHY)
-            row["nodes_total"] = len(nodes)
-            row["nodes_affected"] = affected
-            row["node_health"] = {h: v["health"] for h, v in sorted(per_node.items())}
-            reasons = [per_node[h]["reason"] for h in affected if per_node[h]["reason"]]
-            if reasons and not row.get("message"):
-                # Most common reason first; note when nodes disagree.
-                top, n = Counter(reasons).most_common(1)[0]
-                row["message"] = top + (f" (+{len(set(reasons)) - 1} other reason(s))" if len(set(reasons)) > 1 else "")
-            if not affected and per_node and not unreachable:
-                row["message"] = row.get("message") or (
-                    f"The leader reports {row['health']}, but all {len(per_node)} node(s) "
-                    "report this item healthy. Check it in the UI."
-                )
-    if unreachable:
-        warnings.append(
-            "Could not read per-node status from: " + ", ".join(sorted(unreachable))
-            + " (try a higher --timeout)."
-        )
+_WINDOW_MIN = METRIC_WINDOW_S // 60
 
 
 def _affected(row: dict) -> str:
@@ -306,54 +48,114 @@ def _affected(row: dict) -> str:
     return label
 
 
-@health_group.command("check", help="Show unhealthy sources and destinations.")
-@click.option("-g", "--group", default=None, help="Worker group or fleet (default: the first group listed).")
-@click.option("--all-groups", is_flag=True, help="Check every group that has connected nodes.")
+def _names(ids: list[str], limit: int = 8) -> str:
+    return ", ".join(ids[:limit]) + (f", +{len(ids) - limit} more" if len(ids) > limit else "")
+
+
+@health_group.command("check", help="Show unhealthy sources, destinations and collectors.")
+@click.option("-g", "--group", default=None,
+              help="Check one worker group or fleet (default: every group with connected nodes).")
+@click.option("--all-groups", is_flag=True,
+              help="Check every group with connected nodes. This is the default; the flag is kept for scripts.")
 @click.option("--all", "show_all", is_flag=True, help="List every active item with its health, not just unhealthy ones.")
 @click.option("--summary", "as_summary", is_flag=True,
               help="Output per-group counts, node count and warnings along with the unhealthy items.")
 @click.option("--by-node/--no-by-node", "by_node", default=None,
-              help="Show which nodes each problem is on (default: on for groups of up to "
-                   f"{_NODE_DETAIL_MAX} nodes).")
+              help="--by-node: ask every node about the group's sources and destinations and each pack's, "
+                   "even when the health metric shows nothing wrong. That is 2 requests per node, 2 per "
+                   "pack to one node of each config version, and 2 per node for each pack that has "
+                   "sources or destinations; there is no cap, so name one group with -g. A node or pack "
+                   "that does not answer then leaves the group not healthy. Default: nodes are asked only about "
+                   f"what the metric flags, in groups of up to {NODE_DETAIL_MAX} nodes. --no-by-node: do "
+                   "not ask them.")
+@click.option("--no-collectors", is_flag=True,
+              help="Leave scheduled collectors out: sources and destinations only.")
 @click.option("--fail-on-unhealthy", is_flag=True,
-              help="Exit 2 if anything is unhealthy, 3 if a checked group has no connected nodes.")
+              help="Exit 2 if anything is unhealthy, 3 if a checked group has no health data or "
+                   "only part of it (no connected nodes, nothing measured, or a node, a pack or the "
+                   "pack list that could not be read when the nodes were to settle it).")
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
-def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhealthy, use_table):
-    """Check health of sources and destinations in a worker group or fleet.
+def health_check(group, all_groups, show_all, as_summary, by_node, no_collectors, fail_on_unhealthy, use_table):
+    """Show what is unhealthy: sources, destinations and scheduled collectors.
 
-    Prints a JSON list of unhealthy items ([] when there are none); notes go
-    to stderr. Each item says which nodes it is unhealthy on (nodes_affected).
-    Health is the worst state across the group's nodes, the same as the
-    Critical / Warning counts in the UI.
+    Prints a JSON list, one object per unhealthy item ([] when there are
+    none); notes go to stderr. Without -g every group that has connected nodes
+    is checked. Each item has:
 
-    A group with no connected nodes has no health data: that is reported as a
-    warning, never as healthy. Use --summary for counts per group, and
-    --fail-on-unhealthy to get a non-zero exit code for scripts.
+    \b
+      group, kind    kind is source, destination or collector
+      id, type       plus pack when the item lives inside a pack
+      health         Red or Yellow
+      message        why, from the nodes' own status (or the collector's task error)
+      nodes_affected / nodes_total / node_health   which nodes report it right now,
+                     by hostname (with the node id where hostnames repeat)
+      processes_affected   worker processes reporting it, summed over the
+                     nodes that answered, e.g. "2/9"
+      parts          unhealthy parts: a listener (udp) or a downstream host
+      last_error     when the error was last seen (UTC)
+      collectors:    failed_tasks, last_run and job_id of the last scheduled run
+
+    What is unhealthy is decided by the last 5 minutes of the group's health
+    metric (the one the UI draws its Critical / Warning counts from). When it
+    flags anything in a group, each connected node is asked for its own status
+    as well: that says where and why, and the worse of the two is reported. A
+    group the metric shows as all green costs no node requests, so what turned
+    unhealthy in the last moments is only caught with --by-node, which asks
+    every node regardless, packs included. An empty nodes_affected means no
+    node reports the item unhealthy at this moment: it was unhealthy within
+    those 5 minutes.
+
+    When the metric has nothing for a group, its nodes are asked instead, about
+    the group's own items and each pack's. A group with no connected nodes,
+    with nothing measured, or judged from its nodes when some of them or some
+    packs could not be asked, has no (or partial) health data: that is a
+    warning, never healthy ("healthy": null in --summary). Disconnected
+    nodes cannot be checked; they are named in a warning and counted in
+    nodes_disconnected. Use --summary for
+    counts per group (an object with -g, a list otherwise) and
+    --fail-on-unhealthy for a non-zero exit code.
     """
     try:
+        if group and all_groups:
+            raise click.UsageError("Pass either -g/--group or --all-groups, not both.")
         client = get_client()
-        # Like the UI, only count nodes that are currently connected.
-        all_nodes = [n for n in list_all_nodes(client) if not n.get("disconnected")]
+        # Like the UI, only nodes that are currently connected are checked; the
+        # ones the leader has lost are named in a warning.
+        every_node = list_all_nodes(client)
+        all_nodes = [n for n in every_node if not n.get("disconnected")]
+        gone: dict[str, list[str]] = {}
+        for n in every_node:
+            if n.get("disconnected"):
+                gone.setdefault(n["group"], []).append(n.get("hostname") or n.get("id") or "?")
 
-        if all_groups:
-            if group:
-                raise click.UsageError("Pass either -g/--group or --all-groups, not both.")
-            with_nodes = {n["group"] for n in all_nodes}
-            listed = [g.get("id") for g in list_worker_groups(client).get("items", [])]
-            targets = [g for g in listed if g in with_nodes]
-            skipped = len(listed) - len(targets)
-            if skipped:
-                click.echo(f"Skipping {skipped} group(s) with no connected nodes.", err=True)
-        else:
-            if not group:
-                group = resolve_group(client, None)
-                click.echo(f"No -g given; checking '{group}'.", err=True)
+        skipped: list[str] = []
+        if group:
             targets = [group]
+        else:
+            with_nodes = {n["group"] for n in all_nodes}
+            listed = [
+                g["id"] for g in list_worker_groups(client).get("items", [])
+                if isinstance(g, dict) and g.get("id") and g.get("type") not in _NON_FLEET_TYPES
+            ]
+            targets = [g for g in listed if g in with_nodes]
+            skipped = [g for g in listed if g not in with_nodes]
+            if not all_groups:
+                click.echo(
+                    f"No -g given; checking all {len(targets)} group(s) with connected nodes"
+                    + (f": {_names(targets)}." if targets else "."), err=True,
+                )
+            if skipped:
+                click.echo(
+                    f"Skipping {len(skipped)} group(s) with no connected nodes: {_names(skipped)}.", err=True,
+                )
 
-        results = [
-            check_group(client, g, [n for n in all_nodes if n["group"] == g], node_detail=by_node)
-            for g in targets
-        ]
+        results = check_groups(
+            client, [(g, [n for n in all_nodes if n["group"] == g]) for g in targets],
+            node_detail=by_node, collectors=not no_collectors, disconnected=gone,
+        )
+        failed = [res for res in results if res.get("error")]
+        if failed and (group or len(failed) == len(results)):
+            raise failed[0]["_exception"]
 
         for res in results:
             for w in res["warnings"]:
@@ -362,8 +164,14 @@ def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhea
         unhealthy = [row for res in results for row in res["unhealthy"]]
 
         if as_summary:
-            payload = [{k: v for k, v in res.items() if k != "items"} for res in results]
-            out = payload if all_groups else payload[0]
+            payload = [
+                {k: v for k, v in res.items() if k != "items" and not k.startswith("_")} for res in results
+            ]
+            payload += [
+                {"group": g, "nodes": 0, "nodes_disconnected": len(gone.get(g, [])), "healthy": None,
+                 "skipped": "no connected nodes"}
+                for g in skipped
+            ]
             if use_table:
                 rows = [
                     {
@@ -372,23 +180,26 @@ def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhea
                         **{f"{short}_{c}": r["summary"][k][c]
                            for k, short in (("sources", "src"), ("destinations", "dst"))
                            for c in ("critical", "warning", "healthy", "no_metrics", "disabled")},
+                        "collectors_failing": r["summary"]["collectors"]["failing"]
+                                              + r["summary"]["pack_collectors"]["failing"],
                     }
-                    for r in payload
+                    for r in payload if r.get("summary")
                 ]
                 click.echo(format_output(rows, table=True))
             else:
-                click.echo(format_output(out))
+                click.echo(format_output(payload[0] if group else payload))
         elif show_all:
             rows = [row for res in results for row in res["items"]]
             click.echo(format_output(rows, table=use_table))
         elif use_table:
             # A status message is rare; show the column only when one exists.
             show_message = any(r.get("message") for r in unhealthy)
+            show_group = len(targets) != 1
             table_data = [
                 {
-                    **({"group": r["group"]} if all_groups else {}),
+                    **({"group": r["group"]} if show_group else {}),
                     "kind": r["kind"],
-                    "id": r["id"],
+                    "id": f"{r['pack']}/{r['id']}" if r.get("pack") else r["id"],
                     "type": r["type"],
                     "health": r["health"],
                     "nodes": _affected(r),
@@ -405,19 +216,25 @@ def health_check(group, all_groups, show_all, as_summary, by_node, fail_on_unhea
             if res["healthy"] is None:
                 continue
             s, d = res["summary"]["sources"], res["summary"]["destinations"]
-            bad = len(res["unhealthy"])
-            verdict = "all healthy" if not bad else f"{bad} unhealthy"
+            kinds = [r["kind"] for r in res["unhealthy"]]
+            verdict = "all healthy" if not kinds else f"{len(kinds)} unhealthy: " + ", ".join(
+                f"{kinds.count(k)} {k}(s)" for k in ("source", "destination", "collector") if k in kinds
+            )
             click.echo(
                 f"{res['group']}: {verdict} "
                 f"({s['total'] - s['disabled']} active sources, "
-                f"{d['total'] - d['disabled']} active destinations, {res['nodes']} node(s)).",
+                f"{d['total'] - d['disabled']} active destinations, {res['nodes']} node(s)"
+                + (f", {res['nodes_disconnected']} more disconnected" if res["nodes_disconnected"] else "")
+                + ").",
                 err=True,
             )
+        if not results:
+            click.echo("No group has connected nodes, so there is no health data to report.", err=True)
 
         if fail_on_unhealthy:
             if unhealthy:
                 sys.exit(2)
-            if any(res["healthy"] is None for res in results):
+            if not results or any(res["healthy"] is None for res in results):
                 sys.exit(3)
     except click.UsageError:
         raise
@@ -516,6 +333,8 @@ def _fetch_all_nodes(client, group=None, with_memory: bool = True) -> list[dict]
             "disk_pct": round(disk_pct, 1) if disk_pct is not None else None,
             "heartbeat": hb_status,
             "disconnected": disconnected,
+            # The config version this node is running (compared with the group's below).
+            "config_version": (cribl.get("config") or {}).get("version"),
             "platform": info.get("platform", ""),
         }
         all_nodes.append(node)
@@ -534,26 +353,30 @@ def _fetch_all_nodes(client, group=None, with_memory: bool = True) -> list[dict]
     return all_nodes
 
 
-def _fetch_unhealthy_io(client, groups, nodes=None) -> list[dict]:
-    """Unhealthy sources and destinations across groups, with nodes and reasons.
+def _check_io(client, groups, nodes) -> list[dict]:
+    """Source, destination and collector health for every group that runs something.
 
     Uses the same check as ``health check``. Only groups with connected nodes
-    are checked: a group nothing is running has no health data to report.
+    are checked: a group nothing is running has no health data to report. A
+    group that could not be read is returned too (``error`` set, ``healthy``
+    None), so the report can say it was not checked instead of leaving it out.
     """
     connected = [n for n in (nodes or []) if not n.get("disconnected")]
-    results = []
+    gone: dict[str, list[str]] = {}
+    for n in nodes or []:
+        if n.get("disconnected"):
+            gone.setdefault(n.get("group", ""), []).append(n.get("hostname") or n.get("id") or "?")
+    targets = []
     for g in groups:
         gid = g.get("id", "")
-        if g.get("type", "") in ("search", "outpost"):
+        if g.get("type", "") in _NON_FLEET_TYPES:
             continue
         group_nodes = [n for n in connected if n.get("group") == gid]
-        if nodes is not None and not group_nodes:
-            continue
-        try:
-            results.extend(check_group(client, gid, group_nodes)["unhealthy"])
-        except Exception:
-            continue
-    return results
+        if group_nodes:
+            targets.append((gid, group_nodes))
+    if not targets:
+        return []
+    return check_groups(client, targets, disconnected=gone)
 
 
 def _scan_node_errors(client, node: dict, limit: int, query: str | None = None) -> list[dict]:
@@ -778,34 +601,60 @@ def _format_text_report(report: dict) -> str:
     # Unhealthy IO
     io_items = report["unhealthy_io"]
     lines.append("")
-    lines.append("--- Unhealthy Sources & Destinations " + "-" * 33)
+    lines.append("--- Unhealthy Sources, Destinations & Collectors " + "-" * 21)
     if io_items:
         for item in io_items:
-            kind_s = "source" if item["kind"] == "source" else "dest  "
+            kind_s = {"source": "source   ", "destination": "dest     ", "collector": "collector"}.get(
+                item["kind"], item["kind"])
+            name = f"{item['pack']}/{item['id']}" if item.get("pack") else item["id"]
             lines.append(
-                f"  [{item['group']}] {kind_s} {item['id']} ({item['type']})  {item['health']}"
+                f"  [{item['group']}] {kind_s} {name} ({item['type']})  {item['health']}"
             )
             if item.get("message"):
                 where = _affected(item)
                 lines.append(f"      {where + ' — ' if where else ''}{item['message'][:110]}")
-    else:
+    unknown = {g: s for g, s in (report.get("io_summary") or {}).items() if s.get("healthy") is None}
+    for g, s in unknown.items():
+        if s.get("error"):
+            why = f"not checked: {s['error'][:100]}"
+        elif any("only partly checked" in w for w in s.get("warnings") or []):
+            why = "only partly checked"
+        else:
+            why = "no health data"
+        lines.append(f"  [{g}] {why}")
+    if not io_items and not unknown:
         lines.append("  All sources and destinations are healthy.")
+    elif not io_items:
+        lines.append("  Nothing unhealthy in the groups that could be checked.")
 
-    # Uncommitted config
-    config_status = report.get("config_status") or []
+    # Config status
     lines.append("")
-    lines.append("--- Uncommitted Config " + "-" * 47)
-    if config_status:
-        for c in config_status:
-            if c.get("error"):
-                lines.append(f"  [{c['group']}] could not read version status: {c['error']}")
+    lines.append("--- Config Status " + "-" * 52)
+    config = report.get("config_status") or []
+    for c in config:
+        notes = []
+        if c["total_uncommitted"]:
+            kinds = ", ".join(
+                f"{c[key]} {label}" for key, label in _STATUS_LABELS if c[key]
+            )
+            notes.append(f"{c['total_uncommitted']} uncommitted file(s): {kinds}")
+        if c["not_deployed"]:
+            n = c["commits_not_deployed"]
+            if c["deployed_version"] is None:
+                notes.append(f"never deployed (latest commit {c['latest_commit']})")
             else:
-                lines.append(
-                    f"  [{c['group']}] {c['total_uncommitted']} file(s): {c['modified']} modified, "
-                    f"{c['not_added']} new, {c['created']} created, {c['deleted']} deleted"
+                notes.append(
+                    f"{n if n is not None else 'many'} commit(s) not deployed "
+                    f"(latest {c['latest_commit']}, deployed {c['deployed_version']})"
                 )
-    else:
-        lines.append("  No uncommitted changes.")
+        notes.extend(c.get("errors") or [])
+        lines.append(f"  [{c['group']}] " + "; ".join(notes) if notes else f"  [{c['group']}]")
+        for n in c["nodes_out_of_sync"]:
+            lines.append(
+                f"      {n['hostname']} runs {n['config_version']}, the group deploys {c['deployed_version']}"
+            )
+    if not config:
+        lines.append("  Everything committed and deployed; every node runs its group's version.")
 
     # Errors
     if "errors" in report:
@@ -904,89 +753,229 @@ def _fetch_license_info(client) -> dict:
         return {}
 
 
-def _fetch_io_summary(client, groups, node_groups) -> dict:
-    """Fetch source/destination health counts per active group."""
+def _io_summary(io_results: list[dict]) -> dict:
+    """Source/destination health per checked group.
+
+    ``healthy`` is the check's verdict: True, False, or None when the group
+    has no health data, was only partly checked, or could not be read (then
+    with ``error`` and no counts). Zero unhealthy items only means "fine" when
+    it is True.
+
+    The counts cover everything the check reports: the group's own items,
+    those inside packs (``pack_*``) and what only the health metric knows,
+    such as project subscriptions (``unlisted_*``). Red and yellow across the
+    six, plus the failing collectors, add up to the group's unhealthy items.
+    """
+    def counts(c: dict) -> dict:
+        return {
+            "total": c["total"], "active": c["total"] - c["disabled"], "disabled": c["disabled"],
+            "green": c["healthy"], "red": c["critical"], "yellow": c["warning"], "no_metrics": c["no_metrics"],
+        }
+
+    def other(c: dict) -> dict:
+        return {"total": c["total"], "green": c["healthy"], "red": c["critical"], "yellow": c["warning"]}
+
     summary = {}
-    for g in groups:
-        gid = g.get("id", "")
-        gtype = g.get("type", "")
-        if gtype in ("search", "outpost") or gid not in node_groups:
+    for res in io_results:
+        if res.get("error"):
+            summary[res["group"]] = {"healthy": None, "error": res["error"]}
             continue
-        group_summary = {"sources": {"total": 0, "active": 0, "disabled": 0, "green": 0, "red": 0, "yellow": 0},
-                         "destinations": {"total": 0, "active": 0, "disabled": 0, "green": 0, "red": 0, "yellow": 0}}
-        for kind, path in [("sources", "system/inputs"), ("destinations", "system/outputs")]:
-            try:
-                resp = client.get(f"/api/v1/m/{gid}/{path}")
-                resp.raise_for_status()
-                items = resp.json().get("items", [])
-                for item in items:
-                    group_summary[kind]["total"] += 1
-                    if item.get("disabled"):
-                        group_summary[kind]["disabled"] += 1
-                        continue
-                    group_summary[kind]["active"] += 1
-                    health = _effective_health(item)
-                    if health == "Green":
-                        group_summary[kind]["green"] += 1
-                    elif health == "Red":
-                        group_summary[kind]["red"] += 1
-                    elif health == "Yellow":
-                        group_summary[kind]["yellow"] += 1
-            except Exception:
-                continue
-        summary[gid] = group_summary
+        summary[res["group"]] = {
+            "healthy": res["healthy"],
+            "sources": counts(res["summary"]["sources"]),
+            "destinations": counts(res["summary"]["destinations"]),
+            "collectors": dict(res["summary"]["collectors"]),
+            "pack_sources": other(res["summary"]["pack_sources"]),
+            "pack_destinations": other(res["summary"]["pack_destinations"]),
+            "pack_collectors": dict(res["summary"]["pack_collectors"]),
+            "unlisted_sources": other(res["summary"]["unlisted_sources"]),
+            "unlisted_destinations": other(res["summary"]["unlisted_destinations"]),
+            **({"warnings": list(res["warnings"])} if res.get("warnings") else {}),
+        }
     return summary
 
 
-def _fetch_config_status(client, groups) -> list[dict]:
-    """Check for uncommitted config changes in every group.
+def _version_id(value) -> str:
+    """The commit part of a config version ("9754e5f-4506..." -> "9754e5f")."""
+    return str(value or "").split("-")[0]
 
-    Config lives on the leader, so a group with no connected nodes (an idle
-    group or fleet, or a search/outpost group) can still have pending changes.
-    A group whose status cannot be read is listed with an ``error`` rather than
-    skipped.
+
+def _short_version(value) -> str | None:
+    """A config version cut to a readable length, keeping any second part."""
+    commit, dash, extra = str(value or "").partition("-")
+    return (commit[:8] + (dash + extra[:8] if extra else "")) or None
+
+
+def _same_commit(a, b) -> bool:
+    """True when two versions name the same commit.
+
+    A commit hash is abbreviated to different lengths in different places
+    ("1b42e427", "1b42e427e0e7..."), so commits are compared by prefix. Any
+    second part ("9754e5f-4506...") is ignored: use this to find a deployed
+    version in the commit log, not to decide whether two configs are equal.
     """
-    results = []
-    for g in groups:
-        gid = g.get("id", "")
+    a, b = _version_id(a), _version_id(b)
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
+
+
+def _same_config(a, b) -> bool:
+    """True when two config versions are the same config.
+
+    A version taken while there were uncommitted changes carries a second part
+    after the commit ("9754e5f-4506..."). A node on the bare commit is not
+    running what a group deploys as commit-plus-changes, so the second parts
+    have to agree as well: both absent, or both naming the same thing. Like
+    the commit, that part is a hash the API gives at different lengths (the
+    leader lists all 40 characters), so it too is compared by prefix.
+    """
+    if not _same_commit(a, b):
+        return False
+    extra_a, extra_b = str(a).partition("-")[2], str(b).partition("-")[2]
+    if not extra_a or not extra_b:
+        return not extra_a and not extra_b
+    return extra_a.startswith(extra_b) or extra_b.startswith(extra_a)
+
+
+def _unwrap_status(data) -> dict:
+    """The API returns {items: [status]}; older builds return the status itself."""
+    if not isinstance(data, dict):
+        return {}
+    if "items" in data:
+        items = data.get("items") or []
+        return items[0] if items and isinstance(items[0], dict) else {}
+    return data
+
+
+_STATUS_LABELS = (
+    ("modified", "modified"), ("not_added", "new"), ("created", "created"),
+    ("deleted", "deleted"), ("conflicted", "conflicted"),
+)
+_STATUS_KEYS = tuple(key for key, _label in _STATUS_LABELS)
+
+
+def _fetch_config_status(client, groups, nodes) -> list[dict]:
+    """Where each group's config stands, in the three places it can lag.
+
+    * **uncommitted**: edits on the leader that were never committed
+      (conflicted files included);
+    * **committed, not deployed**: the group's newest commit is not the version
+      it deploys (``configVersion``), which is what the Deploy button's badge
+      in the UI means. A group that has commits and was never deployed counts;
+    * **nodes out of sync**: a connected node runs a different config from the
+      one the group deploys.
+
+    Each of the three is read on its own, so one failing does not hide the
+    others; what could not be read is listed in ``errors`` and reported as
+    unknown (None), never as "nothing pending". Only groups with something to
+    report are returned.
+
+    Uncommitted changes are looked for in every group. Config lives on the
+    leader, so a group with no connected nodes (an idle group or fleet, a
+    search or outpost group) can still have changes pending.
+
+    Whether the newest commit is deployed is judged only where there are nodes
+    to deploy to: a worker group or fleet with nodes, including one whose
+    nodes are all disconnected (its config is still waiting for them). An idle
+    group is usually commits behind because nobody deploys to it, which is not
+    a fault; its ``not_deployed`` is None, with no error, and its commit log is
+    not read.
+    """
+    checked = [g for g in groups if g.get("id")]
+    node_groups = {n["group"] for n in nodes}
+
+    def deploys(g: dict) -> bool:
+        return g.get("type", "") not in _NON_FLEET_TYPES and g["id"] in node_groups
+
+    def read(g: dict) -> dict:
+        gid = g["id"]
+        out: dict = {"errors": []}
         try:
-            data = get_version_status(client, gid)
-            if not isinstance(data, dict):
-                continue
-            # API returns {items: [status_obj]} — unwrap
-            if "items" in data:
-                items = data.get("items", [])
-                status = items[0] if items else {}
-            else:
-                status = data
-            modified = status.get("modified", [])
-            not_added = status.get("not_added", [])
-            created = status.get("created", [])
-            deleted = status.get("deleted", [])
-            conflicted = status.get("conflicted", [])
-            total = len(modified) + len(not_added) + len(created) + len(deleted)
-            if total > 0:
-                results.append({
-                    "group": gid,
-                    "modified": len(modified),
-                    "not_added": len(not_added),
-                    "created": len(created),
-                    "deleted": len(deleted),
-                    "conflicted": len(conflicted),
-                    "total_uncommitted": total,
-                })
-        except Exception as e:  # noqa: BLE001 -- listed with the error, not fatal
-            results.append({"group": gid, "error": (str(e) or type(e).__name__).splitlines()[0][:160]})
+            out["status"] = _unwrap_status(get_version_status(client, gid))
+        except DryRunAbort:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- reported per group below
+            out["errors"].append(f"uncommitted changes could not be read: {str(exc)[:120] or type(exc).__name__}")
+        if not deploys(g):
+            return out
+        try:
+            log = get_version_info(client, gid)
+            commits = log.get("items", []) if isinstance(log, dict) else []
+            out["commits"] = [c for c in commits or [] if isinstance(c, dict) and c.get("hash")]
+        except DryRunAbort:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            out["errors"].append(f"commit log could not be read: {str(exc)[:120] or type(exc).__name__}")
+        return out
+
+    results = []
+    for g, answer, err in map_concurrent(read, checked):
+        if err is not None:
+            if isinstance(err, DryRunAbort):
+                raise err
+            answer = {"errors": [str(err)[:120] or type(err).__name__]}
+        gid = g["id"]
+        status, commits = answer.get("status"), answer.get("commits")
+
+        counts: dict = {k: None for k in _STATUS_KEYS}
+        uncommitted = None  # None: could not be read
+        if status is not None:
+            counts = {k: len(status.get(k) or []) for k in _STATUS_KEYS}
+            uncommitted = sum(counts.values())
+
+        deployed = g.get("configVersion")
+        # Commits are listed newest first: how many sit above the deployed one.
+        not_deployed: bool | None
+        ahead: int | None = None
+        if not deploys(g):
+            not_deployed = None  # no nodes to deploy to: not judged
+        elif commits is None:
+            not_deployed = None  # no commit log to compare with
+        elif not commits:
+            not_deployed, ahead = False, 0  # nothing was ever committed
+        elif not deployed:
+            not_deployed = True  # commits exist and none was ever deployed
+        else:
+            ahead = next((i for i, c in enumerate(commits) if _same_commit(c["hash"], deployed)), None)
+            not_deployed = ahead != 0  # None: older than every commit listed
+
+        behind_nodes = [
+            {"hostname": n["hostname"], "config_version": _short_version(n["config_version"])}
+            for n in nodes
+            if deploys(g) and n["group"] == gid and not n.get("disconnected") and deployed
+            and n.get("config_version") and not _same_config(n["config_version"], deployed)
+        ]
+
+        if not (uncommitted or not_deployed or behind_nodes or answer["errors"]):
+            continue
+        results.append({
+            "group": gid,
+            **counts,
+            "total_uncommitted": uncommitted,
+            "deployed_version": _short_version(deployed),
+            "latest_commit": commits[0]["hash"][:8] if commits else None,
+            # True / False, or None when the commit log could not be read
+            # (then with ``errors``) or the group has no nodes to deploy to.
+            "not_deployed": not_deployed,
+            # How many commits are newer than the deployed one; None when that
+            # cannot be counted (never deployed, deployed version older than
+            # the commits listed, or no commit log).
+            "commits_not_deployed": ahead,
+            "nodes_out_of_sync": behind_nodes,
+            **({"errors": answer["errors"]} if answer["errors"] else {}),
+        })
     return results
 
 
 @health_group.command("report", help="Comprehensive environment health report.")
 @click.option("-g", "--group", default=None, help="Scope to a specific worker group.")
-@click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
+@json_default_options
 @click.option("--skip-errors", is_flag=True, help="Skip log scanning (faster).")
 @click.option("--error-limit", default=10, type=int, help="Max errors per node (default: 10).")
-def health_report(group, as_json, skip_errors, error_limit):
-    """Generate a comprehensive health report for the Cribl environment."""
+def health_report(group, as_text, as_json, skip_errors, error_limit):
+    """Generate a comprehensive health report for the Cribl environment.
+
+    Prints JSON; pass --text for the report a person would read.
+    """
     try:
         client = get_client()
 
@@ -1018,14 +1007,16 @@ def health_report(group, as_json, skip_errors, error_limit):
             n["infra"] = meta.get("infra", "unknown")
         healthy_nodes = sum(1 for n in nodes if n["status"] == "healthy" and n["heartbeat"] == "OK")
 
-        # 3. Unhealthy sources & destinations
-        unhealthy_io = _fetch_unhealthy_io(client, groups, nodes)
+        # 3. Unhealthy sources, destinations and collectors
+        io_results = _check_io(client, groups, nodes)
+        unhealthy_io = [row for res in io_results for row in res["unhealthy"]]
         # Enrich IO entries with infra tier
         for io in unhealthy_io:
             meta = group_meta.get(io.get("group", ""), {})
             io["infra"] = meta.get("infra", "unknown")
         unhealthy_sources = sum(1 for i in unhealthy_io if i["kind"] == "source")
         unhealthy_dests = sum(1 for i in unhealthy_io if i["kind"] == "destination")
+        failing_collectors = sum(1 for i in unhealthy_io if i["kind"] == "collector")
 
         # 4. Version summary
         version_summary = _build_version_summary(nodes)
@@ -1055,10 +1046,10 @@ def health_report(group, as_json, skip_errors, error_limit):
         license_info = _fetch_license_info(client)
 
         # 9. IO health summary for active groups
-        io_summary = _fetch_io_summary(client, groups, node_groups)
+        io_summary = _io_summary(io_results)
 
-        # 10. Config drift detection for every group
-        config_status = _fetch_config_status(client, groups)
+        # 10. Config drift for every group: uncommitted, not deployed, nodes behind
+        config_status = _fetch_config_status(client, groups, nodes)
 
         report = {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -1071,8 +1062,18 @@ def health_report(group, as_json, skip_errors, error_limit):
                 "healthy_nodes": healthy_nodes,
                 "unhealthy_sources": unhealthy_sources,
                 "unhealthy_destinations": unhealthy_dests,
+                "failing_collectors": failing_collectors,
+                # Groups whose sources and destinations could not be judged:
+                # no health data, or the group could not be read.
+                "groups_health_unknown": sum(1 for s in io_summary.values() if s["healthy"] is None),
                 "capacity_alerts": len(capacity_alerts),
                 "version_mismatch": version_summary["mismatch"],
+                "groups_uncommitted": sum(1 for c in config_status if c["total_uncommitted"]),
+                "groups_not_deployed": sum(1 for c in config_status if c["not_deployed"]),
+                # Groups where part of the config status could not be read:
+                # the two counts above say nothing about those.
+                "groups_config_unknown": sum(1 for c in config_status if c.get("errors")),
+                "nodes_out_of_sync": sum(len(c["nodes_out_of_sync"]) for c in config_status),
             },
             "leader": leader_info,
             "license": license_info,
@@ -1087,10 +1088,7 @@ def health_report(group, as_json, skip_errors, error_limit):
         if errors is not None:
             report["errors"] = errors
 
-        if as_json:
-            click.echo(_json.dumps(report, indent=2))
-        else:
-            click.echo(_format_text_report(report))
+        click.echo(_format_text_report(report) if as_text else format_output(report))
     except Exception as e:
         handle_error(e)
 
@@ -1123,20 +1121,25 @@ def _covered_range(rows: list[dict]) -> str:
                       "For one node's CPU, memory, disk and load min/max/avg use `metrics node NODE --summary`.")
 @click.option("-g", "--group", default=None, help="Scope to a specific worker group.")
 @click.option("--hours", default=24, type=int, help="Lookback window in hours (default: 24). Nodes may keep less history; the report says what it covered.")
-@click.option("--threshold", default=80, type=int, help="CPU %% threshold to flag (default: 80).")
-@click.option("--json", "as_json", is_flag=True, help="Output as structured JSON.")
+@click.option("--threshold", default=80, type=int, help="CPU % threshold to flag (default: 80).")
+@json_default_options
 @click.option("--table", "use_table", is_flag=True, help="Output as table.")
-def health_cpu(group, hours, threshold, as_json, use_table):
-    """Detect nodes with CPU spikes above a threshold."""
+def health_cpu(group, hours, threshold, as_text, as_json, use_table):
+    """Detect nodes with CPU spikes above a threshold.
+
+    Prints a JSON list, one object per node ([] when there are no nodes);
+    pass --text for a report or --table for a table.
+    """
     try:
         client = get_client()
         nodes = _fetch_all_nodes(client, group, with_memory=False)
 
         if not nodes:
-            if as_json:
-                click.echo("[]")  # keep stdout parseable
-            else:
+            if as_text:
                 click.echo("No nodes found.")
+            else:
+                click.echo(format_output([], table=use_table))
+                click.echo("No nodes found.", err=True)
             return
 
         duration = hours * 3600
@@ -1203,8 +1206,13 @@ def health_cpu(group, hours, threshold, as_json, use_table):
         # Sort: spikes first (descending), then by max_cpu descending
         results.sort(key=lambda r: (r["status"] != "spike", -(r["max_cpu"] or 0)))
 
-        if as_json:
-            click.echo(_json.dumps(results, indent=2))
+        if use_table:
+            click.echo(format_output(results, table=True, columns=[
+                "hostname", "group", "status", "avg_cpu", "max_cpu", "spikes", "covered_minutes", "partial_window",
+            ]))
+            return
+        if not as_text:
+            click.echo(format_output(results))
             return
 
         spiking = [r for r in results if r["status"] == "spike"]
@@ -1260,7 +1268,7 @@ def health_cpu(group, hours, threshold, as_json, use_table):
             seen = f"in the {_covered_range(analysed)} of data returned" if partial else f"in the last {hours}h"
             lines.append(f"  No nodes exceeded {threshold}% CPU {seen}.")
 
-        if ok_nodes and not use_table:
+        if ok_nodes:
             lines.append("")
             lines.append("--- All Nodes " + "-" * 56)
             hdr = f"  {'HOSTNAME':<38} {'GROUP':<18} {'AVG':>5} {'MAX':>5}  COVERED"

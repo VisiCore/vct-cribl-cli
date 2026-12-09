@@ -7,7 +7,6 @@ Together they mean no task should need a hand-written HTTP script.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import click
@@ -43,13 +42,7 @@ def build_path(path: str, group: str | None = None) -> str:
 
 def _read_body(body: str | None):
     """Parse -d/--data: inline JSON, @file, or @- for stdin."""
-    if body is None:
-        return None
-    if body.startswith("@"):
-        source = body[1:]
-        text = sys.stdin.read() if source == "-" else Path(source).read_text()
-        return parse_json(text, f"body from {'stdin' if source == '-' else source}")
-    return parse_json(body, "body")
+    return None if body is None else parse_json(body, "body")
 
 
 @click.command("api")
@@ -92,7 +85,8 @@ def api_cmd(method, path, group, body, upload, query, headers, output, raw, show
         url = build_path(path, group)
         if body is not None and upload:
             raise click.UsageError("Use either -d/--data or --upload, not both.")
-        client = get_client()
+        # Everything the caller typed is checked before a client is asked for,
+        # so a bad body or option is reported as that, with or without credentials.
         params = []  # list of pairs: a key may repeat (e.g. two filter= params)
         for item in query:
             if "=" not in item:
@@ -112,6 +106,7 @@ def api_cmd(method, path, group, body, upload, query, headers, output, raw, show
             hdrs.setdefault("Content-Type", "application/octet-stream")
         else:
             kwargs["json"] = _read_body(body)
+        client = get_client()
         resp = client.request(method.upper(), url, headers=hdrs or None, **kwargs)
 
         if show_status:

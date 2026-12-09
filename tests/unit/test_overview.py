@@ -75,6 +75,6 @@ def test_summary_json_marks_partial_and_warns_on_stderr():
 
 
 def test_summary_text_flags_partial_totals():
-    result = _run(_client(fail_for="alpha"))
+    result = _run(_client(fail_for="alpha"), "--text")  # JSON is the default
     assert "PARTIAL: could not fetch sources/destinations for alpha" in result.stdout
     assert "(could not fetch sources: timed out)" in result.stdout

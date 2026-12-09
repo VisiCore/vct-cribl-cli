@@ -29,11 +29,10 @@ KNOWN_UNDOCUMENTED = {
     ("GET", "/search/notebooks/{}/{}"),    # .../acl and .../acl/teams (path built from a variable)
     ("POST", "/search/notebooks/{}/{}"),   # .../acl/apply and .../acl/teams/apply
     ("PATCH", "/routes"),                  # legacy flat route table; wrapped tables use /routes/{id}
-    ("GET", "/{}"),                        # health check: /system/inputs|outputs built from a variable
 }
 
 # Raise this when coverage grows; it must never need lowering.
-MIN_COVERED = 480
+MIN_COVERED = 500
 
 
 def test_every_command_calls_a_documented_endpoint():

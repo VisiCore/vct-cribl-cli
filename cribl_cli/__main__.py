@@ -4,7 +4,8 @@ from cribl_cli.cli import cli
 
 
 def main() -> None:
-    cli(standalone_mode=True)
+    # Name the program "cribl" in usage and help, however it was started.
+    cli(standalone_mode=True, prog_name="cribl")
 
 
 if __name__ == "__main__":

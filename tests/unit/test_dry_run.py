@@ -45,6 +45,21 @@ def test_dry_run_sends_reads(capsys):
     assert "(read, sent)" in capsys.readouterr().err
 
 
+def test_dry_run_sends_metric_queries(capsys):
+    """POST /system/metrics/query only reads, so health commands still work under --dry-run."""
+    sent = []
+    inner = httpx.MockTransport(lambda req: sent.append(req) or httpx.Response(200, json={"results": []}))
+    client = httpx.Client(base_url="https://cribl.example.com", transport=DryRunTransport(inner))
+
+    resp = client.post("/api/v1/system/metrics/query", json={"aggs": {}})
+
+    assert resp.status_code == 200 and len(sent) == 1
+    assert "(read, sent)" in capsys.readouterr().err
+    with pytest.raises(DryRunAbort):  # any other POST is still a write
+        client.post("/api/v1/system/metrics", json={})
+    assert len(sent) == 1
+
+
 def test_dry_run_get_then_patch_shows_the_patch(capsys):
     """A merge-on-update (GET then PATCH) logs the PATCH body, not just the GET."""
     inner = httpx.MockTransport(lambda req: httpx.Response(200, json={"id": "p1"}))

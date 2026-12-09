@@ -50,9 +50,10 @@ def notebooks_group():
 
 
 @notebooks_group.command("list")
-@click.option("-g", "--group", default="default_search")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def notebooks_list(group, use_table):
+    """List the Search notebooks in a search group."""
     try:
         client = get_client()
         g = group
@@ -64,9 +65,10 @@ def notebooks_list(group, use_table):
 
 @notebooks_group.command("get")
 @click.argument("notebook_id")
-@click.option("-g", "--group", default="default_search")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def notebooks_get(notebook_id, group, use_table):
+    """Show one notebook with its cells."""
     try:
         client = get_client()
         g = group
@@ -81,8 +83,9 @@ def notebooks_get(notebook_id, group, use_table):
 @click.option("--name", required=True, help="Notebook name.")
 @click.option("--description", default=None, help="Notebook description.")
 @click.option("--markdown", default=None, help="Initial markdown content for the notebook.")
-@click.option("-g", "--group", default="default_search")
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
 def notebooks_create(name, description, markdown, group):
+    """Create a notebook, optionally with a first markdown cell."""
     try:
         import time as _time
         client = get_client()
@@ -136,12 +139,12 @@ def notebooks_create(name, description, markdown, group):
 @notebooks_group.command("add", help="Add a section to a notebook.")
 @click.argument("notebook_id")
 @click.argument("query_json")
-@click.option("-g", "--group", default="default_search")
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
 def notebooks_add(notebook_id, query_json, group):
     try:
+        query = parse_json(query_json, "query config")
         client = get_client()
         g = group
-        query = parse_json(query_json, "query config")
         data = add_notebook_query(client, g, notebook_id, query)
         click.echo(format_output(data))
     except Exception as e:
@@ -150,8 +153,9 @@ def notebooks_add(notebook_id, query_json, group):
 
 @notebooks_group.command("delete")
 @click.argument("notebook_id")
-@click.option("-g", "--group", default="default_search")
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
 def notebooks_delete(notebook_id, group):
+    """Delete a notebook. Preview with --dry-run."""
     try:
         client = get_client()
         g = group
@@ -163,8 +167,8 @@ def notebooks_delete(notebook_id, group):
 
 @notebooks_group.command("acl", help="Show a notebook's explicit sharing grants (members and teams).")
 @click.argument("notebook_id")
-@click.option("-g", "--group", default="default_search")
-@click.option("--table", "use_table", is_flag=True)
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
+@click.option("--table", "use_table", is_flag=True, help="Output as table.")
 def notebooks_acl(notebook_id, group, use_table):
     """List explicit member and team grants on a notebook.
 
@@ -195,7 +199,7 @@ def notebooks_acl(notebook_id, group, use_table):
     show_default=True,
     help="Access level to grant.",
 )
-@click.option("-g", "--group", default="default_search")
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
 def notebooks_share(notebook_id, principal, team, permission, group):
     try:
         client = get_client()
@@ -212,7 +216,7 @@ def notebooks_share(notebook_id, principal, team, permission, group):
 @click.argument("notebook_id")
 @click.argument("principal")
 @click.option("--team", is_flag=True, help="PRINCIPAL is a team id (default: a member id — user or API credential).")
-@click.option("-g", "--group", default="default_search")
+@click.option("-g", "--group", default="default_search", help="Search group (default: default_search).")
 def notebooks_unshare(notebook_id, principal, team, group):
     """Revoke PRINCIPAL's grant on a notebook.
 
