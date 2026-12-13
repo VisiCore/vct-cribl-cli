@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, call, patch
 
 import httpx
+import pytest
 
 from cribl_cli.api.client import RetryTransport
 
@@ -77,9 +78,10 @@ def test_max_retries_exhausted():
     assert inner.handle_request.call_count == 4
 
 
+@patch("cribl_cli.api.client.random.random", return_value=0.5)  # jitter factor 1.0
 @patch("cribl_cli.api.client.time.sleep")
-def test_backoff_timing(mock_sleep):
-    """Verify exponential backoff: sleep(1), sleep(2), sleep(4)."""
+def test_backoff_timing(mock_sleep, _rand):
+    """Verify exponential backoff: sleep(1), sleep(2), sleep(4) at the middle of the jitter."""
     inner = MagicMock()
     inner.handle_request.return_value = _mock_response(504)
     transport = RetryTransport(inner)
@@ -125,8 +127,9 @@ def _rate_limited(retry_after=None):
     return resp
 
 
+@patch("cribl_cli.api.client.random.random", return_value=0.5)
 @patch("cribl_cli.api.client.time.sleep")
-def test_a_rate_limited_read_is_tried_again(mock_sleep):
+def test_a_rate_limited_read_is_tried_again(mock_sleep, _rand):
     """Reading many groups at once can meet a 429: the read waits and succeeds."""
     inner = MagicMock()
     limited = _rate_limited()
@@ -139,8 +142,9 @@ def test_a_rate_limited_read_is_tried_again(mock_sleep):
     limited.close.assert_called_once()  # the refused response's connection is released
 
 
+@patch("cribl_cli.api.client.random.random", return_value=0.0)  # no spread on Retry-After
 @patch("cribl_cli.api.client.time.sleep")
-def test_a_rate_limited_read_waits_as_long_as_it_is_asked_to_within_reason(mock_sleep):
+def test_a_rate_limited_read_waits_as_long_as_it_is_asked_to_within_reason(mock_sleep, _rand):
     inner = MagicMock()
     inner.handle_request.side_effect = [
         _rate_limited("3"), _rate_limited("600"), _rate_limited("Wed, 21 Oct 2026 07:28:00 GMT"), _mock_response(200),
@@ -149,8 +153,9 @@ def test_a_rate_limited_read_waits_as_long_as_it_is_asked_to_within_reason(mock_
     response = RetryTransport(inner).handle_request(_make_request("GET"))
 
     assert response.status_code == 200
-    # What was asked for; capped at 10 seconds; a date falls back to the backoff.
-    assert mock_sleep.call_args_list == [call(3.0), call(10), call(4)]
+    # What was asked for; capped at 10 seconds; a date falls back to the
+    # backoff (4 s at attempt 2, halved by the lowest jitter).
+    assert mock_sleep.call_args_list == [call(3.0), call(10), call(2.0)]
 
 
 @patch("cribl_cli.api.client.time.sleep")
@@ -180,3 +185,42 @@ def test_a_rate_limited_write_is_not_repeated():
 
     assert RetryTransport(inner).handle_request(request).status_code == 429
     assert inner.handle_request.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Jitter, and what is never retried
+# ---------------------------------------------------------------------------
+
+def test_backoff_is_jittered_within_half_to_one_and_a_half():
+    from cribl_cli.api.client import _retry_delay
+    resp = _mock_response(503)
+    resp.headers = httpx.Headers({})
+    for attempt in range(3):
+        base = 2 ** attempt
+        assert _retry_delay(resp, attempt, rand=lambda: 0.0) == base * 0.5
+        assert _retry_delay(resp, attempt, rand=lambda: 0.999999) == pytest.approx(base * 1.5, rel=1e-5)
+
+
+def test_concurrent_failures_do_not_retry_in_lockstep():
+    """Requests that failed together come back spread out, not at one moment."""
+    from cribl_cli.api.client import _retry_delay
+    resp = _rate_limited("2")
+    delays = {round(_retry_delay(resp, 0), 6) for _ in range(50)}
+    assert len(delays) > 10
+    assert all(2 <= d <= 2.5 for d in delays)  # Retry-After is a floor, spread by up to a quarter
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/v1/m/default/system/inputs"),
+    ("PATCH", "/api/v1/m/default/system/inputs/x"),
+])
+def test_a_write_that_is_not_idempotent_is_never_retried(method, path, status):
+    inner = MagicMock()
+    inner.handle_request.return_value = _rate_limited("1") if status == 429 else _mock_response(status)
+    request = httpx.Request(method, f"https://cribl.example.com{path}")
+    with patch("cribl_cli.api.client.time.sleep") as sleep:
+        response = RetryTransport(inner).handle_request(request)
+    assert response.status_code == status
+    assert inner.handle_request.call_count == 1
+    sleep.assert_not_called()
