@@ -993,3 +993,22 @@ def test_get_group_types_warns_when_it_cannot_filter(capsys):
     client.get.side_effect = httpx.ConnectError("refused")
     assert get_group_types(client) == {}
     assert "group types could not be read (refused)" in capsys.readouterr().err
+
+
+def test_a_node_without_a_metrics_endpoint_is_not_a_failed_read():
+    """Search workers answer 404 for /system/metrics: memory is unknown, the report is not degraded."""
+    no_free = {"items": [{**_WORKERS_EDGE["items"][0],
+                          "info": {k: v for k, v in _WORKERS_EDGE["items"][0]["info"].items() if k != "freemem"}}]}
+    client = _build_mock_client(workers_edge=no_free, workers_all=no_free)
+    plain = client.get.side_effect
+
+    def get(url, **kwargs):
+        if "/system/metrics" in url:
+            req = httpx.Request("GET", f"https://cribl.example.com{url}")
+            raise httpx.HTTPStatusError("404 Not Found", request=req, response=httpx.Response(404, request=req))
+        return plain(url, **kwargs)
+
+    client.get.side_effect = get
+    report = json.loads(_report(client).stdout)
+    assert report["nodes"][0]["mem_pct"] is None
+    assert "errors" not in report and report["degraded"] is False

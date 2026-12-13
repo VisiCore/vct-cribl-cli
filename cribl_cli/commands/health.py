@@ -253,10 +253,17 @@ def _node_memory(client, wid: str, total_mem: int) -> tuple[int, int, float | No
     """Return (total_mem, free_mem, mem_pct) for a node from its recent metrics.
 
     The worker list does not carry free memory, so it is read from the node's
-    own metrics endpoint. No metrics is "unknown" (None); a failed read
-    raises, so the caller can say what could not be read.
+    own metrics endpoint. No metrics is "unknown" (None), and so is a 404: a
+    node that has no metrics endpoint at all (a Search worker) is not a
+    failed read. Any other failure raises, so the caller can say what could
+    not be read.
     """
-    metrics = get_node_metrics(client, wid, duration_seconds=300)
+    try:
+        metrics = get_node_metrics(client, wid, duration_seconds=300)
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return total_mem, 0, None
+        raise
     if not metrics:
         return total_mem, 0, None
     latest = metrics[-1]
