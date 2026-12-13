@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -64,8 +65,34 @@ def save_rc(rc: CriblRc, path: Path | None = None) -> None:
         profiles_raw[name] = d
 
     data = {"profiles": profiles_raw, "activeProfile": rc.active_profile}
-    rc_file.write_text(json.dumps(data, indent=2) + "\n")
-    rc_file.chmod(0o600)
+    _write_private(rc_file, json.dumps(data, indent=2) + "\n")
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write *text* to *path* so that no one but the owner can ever read it.
+
+    The file holds secrets. Writing it and then calling chmod would leave it
+    readable under the default umask until the chmod ran, so the text goes to
+    a temporary file that is created 0600 (``mkstemp``) in the same directory
+    and is then renamed over *path* in one step. A reader sees the old file or
+    the new one, never a half-written one. A symlinked rc file is followed, so
+    the file it points to is the one replaced.
+    """
+    target = Path(os.path.realpath(path))
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)  # mkstemp already uses 0600; be explicit about it
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def config_from_context() -> CriblConfig | None:
