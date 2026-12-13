@@ -127,3 +127,43 @@ def test_token_refresh_when_expired(mocker):
     assert token2 == "new-tok"
 
     assert mock_post.call_count == 2
+
+
+def test_concurrent_cold_start_signs_in_once(monkeypatch):
+    """Threads that all need a token before the first arrives share one sign-in."""
+    import threading
+    import time as _time
+
+    from cribl_cli.auth import oauth
+    from cribl_cli.utils.concurrency import map_concurrent
+
+    oauth.clear_token_cache()
+    calls = []
+    gate = threading.Event()
+
+    def slow_sign_in(config):
+        calls.append(1)
+        gate.wait(0.2)  # long enough for every other thread to arrive
+        return "tok", 3600
+
+    monkeypatch.setattr(oauth, "_get_cloud_token", slow_sign_in)
+    config = MagicMock(auth_type="cloud")
+    started = _time.time()
+    results = map_concurrent(lambda _i: oauth.get_access_token(config), range(8))
+    oauth.clear_token_cache()
+
+    assert [r for _i, r, _e in results] == ["tok"] * 8
+    assert len(calls) == 1
+    assert _time.time() - started < 2
+
+
+def test_an_expired_token_is_fetched_again_once(monkeypatch):
+    from cribl_cli.auth import oauth
+    from cribl_cli.utils.concurrency import map_concurrent
+
+    oauth._cached_token = {"token": "old", "expires_at": 0}
+    calls = []
+    monkeypatch.setattr(oauth, "_get_cloud_token", lambda c: calls.append(1) or ("new", 3600))
+    results = map_concurrent(lambda _i: oauth.get_access_token(MagicMock(auth_type="cloud")), range(8))
+    oauth.clear_token_cache()
+    assert {r for _i, r, _e in results} == {"new"} and len(calls) == 1
