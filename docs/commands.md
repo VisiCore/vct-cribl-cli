@@ -586,6 +586,16 @@ only the health metric knows, such as project subscriptions (`unlisted_*`).
 Red and yellow across them, plus the failing collectors, add up to the group's
 items in `unhealthy_io`. `summary.groups_health_unknown` counts the `null`s.
 Zero unhealthy items only means "fine" for a group whose `healthy` is `true`.
+A group whose nodes are all disconnected is checked too and reported `null`;
+a group with no nodes at all is inactive and not checked.
+
+`degraded` is `true` when part of the report could not be determined, with
+`degraded_reasons` saying which: no node connected, groups whose health is
+unknown, config status that could not be read, or leader info, license or a
+node's memory that could not be read. Those failures are also listed in
+`errors` as `fetch_error` rows (`channel` `system/info`, `system/licenses` or
+`memory`), first, even with `--skip-errors` (then `error_scan_skipped` is
+`true`). When `degraded` is `true`, a zero in `summary` may mean "not known".
 
 ---
 

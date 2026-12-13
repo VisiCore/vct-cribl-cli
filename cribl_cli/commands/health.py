@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sys
 import time as _time
+from collections import Counter
 from datetime import datetime, timezone
 
 import click
@@ -252,12 +253,10 @@ def _node_memory(client, wid: str, total_mem: int) -> tuple[int, int, float | No
     """Return (total_mem, free_mem, mem_pct) for a node from its recent metrics.
 
     The worker list does not carry free memory, so it is read from the node's
-    own metrics endpoint. Any failure degrades to "unknown" rather than raising.
+    own metrics endpoint. No metrics is "unknown" (None); a failed read
+    raises, so the caller can say what could not be read.
     """
-    try:
-        metrics = get_node_metrics(client, wid, duration_seconds=300)
-    except Exception:
-        return total_mem, 0, None
+    metrics = get_node_metrics(client, wid, duration_seconds=300)
     if not metrics:
         return total_mem, 0, None
     latest = metrics[-1]
@@ -268,11 +267,24 @@ def _node_memory(client, wid: str, total_mem: int) -> tuple[int, int, float | No
     return total_mem, total_mem - mem_used, mem_used / total_mem * 100
 
 
-def _fetch_all_nodes(client, group=None, with_memory: bool = True) -> list[dict]:
+def _describe(exc: BaseException) -> str:
+    return str(exc)[:160] or type(exc).__name__
+
+
+def _fetch_error(node: str, group: str, channel: str, message: str) -> dict:
+    """A row for report["errors"]: something the report could not read."""
+    return {"node": node, "group": group, "level": "fetch_error", "channel": channel,
+            "time": "", "message": message[:200]}
+
+
+def _fetch_all_nodes(client, group=None, with_memory: bool = True,
+                     fetch_errors: list[dict] | None = None) -> list[dict]:
     """Fetch all nodes (edge + stream workers) with enriched health data.
 
     ``with_memory=False`` skips the per-node memory lookup for callers that do
-    not report memory, so they never wait on a slow node for it.
+    not report memory, so they never wait on a slow node for it. A node whose
+    memory could not be read keeps ``mem_pct`` None, and when *fetch_errors*
+    is given a ``fetch_error`` row saying so is added to it.
     """
     now = _time.time()
 
@@ -343,9 +355,19 @@ def _fetch_all_nodes(client, group=None, with_memory: bool = True) -> list[dict]
 
     # freemem is not in the worker list — read it from each node, in parallel
     # (one slow node used to hold up every node behind it).
-    for node, result, _err in map_concurrent(
+    for node, result, err in map_concurrent(
         lambda n: _node_memory(client, n["id"], n["total_mem"]), need_memory
     ):
+        if err is not None:
+            if isinstance(err, DryRunAbort):
+                raise err
+            node["mem_pct"] = None
+            if fetch_errors is not None:
+                fetch_errors.append(_fetch_error(
+                    node["hostname"] or node["id"], node["group"], "memory",
+                    f"memory could not be read: {_describe(err)}",
+                ))
+            continue
         total_mem, free_mem, mem_pct = result
         node["total_mem"] = total_mem
         node["free_mem"] = free_mem
@@ -356,10 +378,14 @@ def _fetch_all_nodes(client, group=None, with_memory: bool = True) -> list[dict]
 def _check_io(client, groups, nodes) -> list[dict]:
     """Source, destination and collector health for every group that runs something.
 
-    Uses the same check as ``health check``. Only groups with connected nodes
-    are checked: a group nothing is running has no health data to report. A
-    group that could not be read is returned too (``error`` set, ``healthy``
-    None), so the report can say it was not checked instead of leaving it out.
+    Uses the same check as ``health check``. Groups with connected nodes are
+    checked. A group whose nodes are all disconnected is included too, with no
+    nodes to ask: the check reports it ``healthy`` None (unknown) with a
+    warning naming the lost nodes, so a deployment whose nodes have dropped
+    off never reads as "nothing unhealthy". A group with no nodes at all runs
+    nothing and is left out (it is counted as inactive). A group that could
+    not be read is returned too (``error`` set, ``healthy`` None), so the
+    report can say it was not checked instead of leaving it out.
     """
     connected = [n for n in (nodes or []) if not n.get("disconnected")]
     gone: dict[str, list[str]] = {}
@@ -372,7 +398,7 @@ def _check_io(client, groups, nodes) -> list[dict]:
         if g.get("type", "") in _NON_FLEET_TYPES:
             continue
         group_nodes = [n for n in connected if n.get("group") == gid]
-        if group_nodes:
+        if group_nodes or gid in gone:
             targets.append((gid, group_nodes))
     if not targets:
         return []
@@ -553,6 +579,9 @@ def _format_text_report(report: dict) -> str:
         f"{total} nodes ({healthy} healthy) | "
         f"{alert_count} alert(s)"
     )
+    if report.get("degraded"):
+        lines.append("DEGRADED: parts of this report are unknown, not healthy:")
+        lines.extend(f"  - {r}" for r in report.get("degraded_reasons", []))
 
     # Node Health
     lines.append("")
@@ -669,7 +698,7 @@ def _format_text_report(report: dict) -> str:
                 )
         else:
             lines.append("  No errors found.")
-    else:
+    if report.get("error_scan_skipped") or "errors" not in report:
         lines.append("")
         lines.append("  (error scanning skipped — use without --skip-errors to include)")
 
@@ -677,8 +706,12 @@ def _format_text_report(report: dict) -> str:
     return "\n".join(lines)
 
 
-def _fetch_leader_info(client) -> dict:
-    """Fetch leader node system info: version, uptime, resources, notifications."""
+def _fetch_leader_info(client, fetch_errors: list[dict] | None = None) -> dict:
+    """Fetch leader node system info: version, uptime, resources, notifications.
+
+    On failure returns {} and, when *fetch_errors* is given, adds a
+    ``fetch_error`` row saying why.
+    """
     try:
         data = get_system_info(client)
         # API returns {items: [info_obj]} — unwrap it
@@ -722,12 +755,21 @@ def _fetch_leader_info(client) -> dict:
             "worker_processes": info.get("workerProcesses", 0),
             "notifications": notifications,
         }
-    except Exception:
+    except DryRunAbort:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- reported in fetch_errors; the rest of the report stands
+        if fetch_errors is not None:
+            fetch_errors.append(_fetch_error("leader", "", "system/info",
+                                             f"leader info could not be read: {_describe(exc)}"))
         return {}
 
 
-def _fetch_license_info(client) -> dict:
-    """Fetch license quota and expiration."""
+def _fetch_license_info(client, fetch_errors: list[dict] | None = None) -> dict:
+    """Fetch license quota and expiration.
+
+    On failure returns {} and, when *fetch_errors* is given, adds a
+    ``fetch_error`` row saying why.
+    """
     try:
         config = EndpointConfig(scope="global", path="system/licenses")
         endpoints = create_endpoints(config)
@@ -741,15 +783,20 @@ def _fetch_license_info(client) -> dict:
         if exp:
             try:
                 exp_date = datetime.fromtimestamp(exp, tz=timezone.utc).strftime("%Y-%m-%d")
-            except Exception:
-                pass
+            except (TypeError, ValueError, OverflowError, OSError):
+                exp_date = ""  # an expiry the API gave in a form that is not epoch seconds
         return {
             "quota_gb_per_day": lic.get("quota", 0),
             "license_class": lic.get("cls", lic.get("class", "?")),
             "expiration_epoch": exp,
             "expiration_date": exp_date,
         }
-    except Exception:
+    except DryRunAbort:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- reported in fetch_errors; the rest of the report stands
+        if fetch_errors is not None:
+            fetch_errors.append(_fetch_error("leader", "", "system/licenses",
+                                             f"license could not be read: {_describe(exc)}"))
         return {}
 
 
@@ -851,6 +898,41 @@ _STATUS_LABELS = (
     ("deleted", "deleted"), ("conflicted", "conflicted"),
 )
 _STATUS_KEYS = tuple(key for key, _label in _STATUS_LABELS)
+
+
+def classify_groups(groups: list[dict], nodes: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """``(active, inactive, ignored)``: every group in exactly one of the three.
+
+    Active: has nodes (connected or not; one whose nodes are all disconnected
+    is active and its health unknown). Ignored: a search or outpost group
+    without nodes, which is not a gap in coverage. Inactive: the rest.
+    """
+    node_groups = {n.get("group") for n in nodes}
+    active = [g for g in groups if g.get("id") in node_groups]
+    idle = [g for g in groups if g.get("id") not in node_groups]
+    ignored = [g for g in idle if g.get("type") in _NON_FLEET_TYPES]
+    inactive = [g for g in idle if g.get("type") not in _NON_FLEET_TYPES]
+    return active, inactive, ignored
+
+
+def _degraded_reasons(nodes: list[dict], io_summary: dict, config_status: list[dict],
+                      fetch_errors: list[dict]) -> list[str]:
+    """Why parts of the report are unknown rather than fine; [] when nothing is."""
+    reasons: list[str] = []
+    if nodes and all(n.get("disconnected") for n in nodes):
+        reasons.append(f"No node is connected (all {len(nodes)} disconnected): source and destination "
+                       "health could not be checked anywhere.")
+    unknown = sorted(g for g, s in io_summary.items() if s.get("healthy") is None)
+    if unknown:
+        reasons.append(f"Source/destination health is unknown for {len(unknown)} group(s): {', '.join(unknown)}.")
+    config_unknown = sorted(c["group"] for c in config_status if c.get("errors"))
+    if config_unknown:
+        reasons.append(f"Config status could not be fully read for: {', '.join(config_unknown)}.")
+    if fetch_errors:
+        what = Counter(e["channel"] for e in fetch_errors)
+        parts = [f"{n} node(s) memory" if ch == "memory" else ch for ch, n in sorted(what.items())]
+        reasons.append(f"Could not read: {', '.join(parts)} (see errors).")
+    return reasons
 
 
 def _fetch_config_status(client, groups, nodes) -> list[dict]:
@@ -999,8 +1081,12 @@ def health_report(group, as_text, as_json, skip_errors, error_limit):
                 "isFleet": g.get("isFleet", False),
             }
 
+        # What the report could not read (memory, leader, license): listed in
+        # report["errors"] as fetch_error rows and counted towards "degraded".
+        fetch_errors: list[dict] = []
+
         # 2. Fetch all nodes
-        nodes = _fetch_all_nodes(client, group)
+        nodes = _fetch_all_nodes(client, group, fetch_errors=fetch_errors)
         # Enrich nodes with infra tier from group metadata
         for n in nodes:
             meta = group_meta.get(n.get("group", ""), {})
@@ -1033,17 +1119,13 @@ def health_report(group, as_text, as_json, skip_errors, error_limit):
         # groups with no nodes are not a gap in Stream/Edge coverage (and exist
         # by default), so they are counted separately; the three always add up
         # to total_groups.
-        node_groups = {n["group"] for n in nodes}
-        active_groups = [g for g in groups if g["id"] in node_groups]
-        idle = [g for g in groups if g["id"] not in node_groups]
-        ignored_groups = [g for g in idle if g.get("type") in _NON_FLEET_TYPES]
-        inactive_groups = [g for g in idle if g.get("type") not in _NON_FLEET_TYPES]
+        active_groups, inactive_groups, ignored_groups = classify_groups(groups, nodes)
 
         # 7. Leader node info
-        leader_info = _fetch_leader_info(client)
+        leader_info = _fetch_leader_info(client, fetch_errors)
 
         # 8. License info
-        license_info = _fetch_license_info(client)
+        license_info = _fetch_license_info(client, fetch_errors)
 
         # 9. IO health summary for active groups
         io_summary = _io_summary(io_results)
@@ -1085,8 +1167,15 @@ def health_report(group, as_text, as_json, skip_errors, error_limit):
             "io_summary": io_summary,
             "config_status": config_status,
         }
-        if errors is not None:
-            report["errors"] = errors
+        if errors is not None or fetch_errors:
+            report["errors"] = fetch_errors + (errors or [])
+        if skip_errors:
+            report["error_scan_skipped"] = True
+        reasons = _degraded_reasons(nodes, io_summary, config_status, fetch_errors)
+        # True when part of the report could not be determined: then a zero
+        # anywhere in the summary may only mean "not known".
+        report["degraded"] = bool(reasons)
+        report["degraded_reasons"] = reasons
 
         click.echo(_format_text_report(report) if as_text else format_output(report))
     except Exception as e:
