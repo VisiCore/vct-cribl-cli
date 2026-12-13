@@ -6,7 +6,7 @@ import click
 from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.workers import list_all_nodes
 from cribl_cli.output.formatter import format_output, json_default_options
-from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.concurrency import GROUP_WORKERS, map_concurrent
 from cribl_cli.utils.errors import DryRunAbort, handle_error
 from cribl_cli.utils.io_health import fetch_metric_health, match_levels
 
@@ -143,7 +143,7 @@ def overview_summary(as_text, as_json):
         for task, items, err in map_concurrent(read, [
             (g.get("id", "?"), kind) for g in groups if g.get("type", "stream") not in ("search", "outpost")
             for kind in ("inputs", "outputs")
-        ]):
+        ], max_workers=GROUP_WORKERS, retry_transient=True):
             if err is None:
                 listed[task] = items
             else:
@@ -158,8 +158,6 @@ def overview_summary(as_text, as_json):
             gid = g.get("id", "?")
             gtype = g.get("type", "stream")
             desc = g.get("description", "")
-            is_fleet = g.get("isFleet", False)
-            is_search = g.get("isSearch", False)
 
             # Count nodes in this group
             group_nodes = [n for n in nodes if n["group"] == gid]
@@ -249,7 +247,7 @@ def overview_summary(as_text, as_json):
             return
 
         # Text output
-        click.echo(f"Cribl Environment Summary")
+        click.echo("Cribl Environment Summary")
         click.echo(f"{'=' * 70}")
         if partial_groups:
             click.echo(f"PARTIAL: could not fetch sources/destinations for {', '.join(partial_groups)}")

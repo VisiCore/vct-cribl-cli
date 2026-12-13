@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -66,11 +68,8 @@ def test_load_rc_parses_valid_file(mocker):
 # ---------------------------------------------------------------------------
 
 
-def test_save_rc_writes_json(mocker):
-    """save_rc writes JSON to the file and sets 0o600 permissions."""
-    mock_path = MagicMock(spec=Path)
-
-    rc = CriblRc(
+def _rc() -> CriblRc:
+    return CriblRc(
         profiles={
             "default": ProfileConfig(
                 base_url="https://cribl.example.com",
@@ -82,18 +81,66 @@ def test_save_rc_writes_json(mocker):
         active_profile="default",
     )
 
-    save_rc(rc, path=mock_path)
 
-    # Verify write_text was called with valid JSON
-    written = mock_path.write_text.call_args[0][0]
-    parsed = json.loads(written)
+def test_save_rc_writes_json(tmp_path):
+    """save_rc writes the profiles as JSON, readable by the owner only."""
+    path = tmp_path / ".criblrc"
+    save_rc(_rc(), path=path)
+
+    parsed = json.loads(path.read_text())
     assert parsed["activeProfile"] == "default"
     assert parsed["profiles"]["default"]["baseUrl"] == "https://cribl.example.com"
     assert parsed["profiles"]["default"]["clientId"] == "cid"
     assert parsed["profiles"]["default"]["clientSecret"] == "csec"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == [".criblrc"]  # no temporary file left behind
 
-    # Verify chmod 0o600
-    mock_path.chmod.assert_called_once_with(0o600)
+
+def test_save_rc_is_never_readable_by_others(tmp_path, monkeypatch):
+    """The file is 0600 from the moment it exists, whatever the umask, and an
+    existing world-readable file is replaced by a private one."""
+    path = tmp_path / ".criblrc"
+    path.write_text("{}")
+    path.chmod(0o644)
+    old_umask = os.umask(0)
+    try:
+        seen_modes = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            seen_modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            real_replace(src, dst)
+
+        monkeypatch.setattr("cribl_cli.config.loader.os.replace", spy_replace)
+        save_rc(_rc(), path=path)
+    finally:
+        os.umask(old_umask)
+    assert seen_modes == [0o600]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_save_rc_follows_a_symlink(tmp_path):
+    real = tmp_path / "real-rc"
+    real.write_text("{}")
+    link = tmp_path / ".criblrc"
+    link.symlink_to(real)
+    save_rc(_rc(), path=link)
+    assert link.is_symlink()
+    assert json.loads(real.read_text())["activeProfile"] == "default"
+
+
+def test_save_rc_failure_leaves_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / ".criblrc"
+    path.write_text('{"profiles": {}, "activeProfile": "old"}')
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("cribl_cli.config.loader.os.replace", boom)
+    with pytest.raises(OSError):
+        save_rc(_rc(), path=path)
+    assert json.loads(path.read_text())["activeProfile"] == "old"
+    assert [p.name for p in tmp_path.iterdir()] == [".criblrc"]
 
 
 # ---------------------------------------------------------------------------

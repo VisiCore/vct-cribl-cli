@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
+import random
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -37,16 +39,34 @@ def _is_read(request: httpx.Request) -> bool:
     )
 
 
-def _retry_delay(response: httpx.Response, attempt: int) -> float:
-    """Seconds to wait before trying again: exponential, or what a 429 asks for."""
-    delay: float = _BACKOFF_BASE * (2 ** attempt)
+def _retry_after(response: httpx.Response) -> float:
+    """Seconds a 429 asks to wait (Retry-After in seconds); 0 when absent or unusable."""
+    try:
+        asked = float(response.headers.get("retry-after", ""))
+    except (TypeError, ValueError):
+        return 0.0  # no header, or an HTTP date: fall back to the backoff
+    if math.isnan(asked) or asked < 0:
+        return 0.0
+    return asked
+
+
+def _retry_delay(response: httpx.Response, attempt: int, rand: Callable[[], float] | None = None) -> float:
+    """Seconds to wait before trying again.
+
+    Exponential backoff with jitter: between half and one and a half times
+    ``_BACKOFF_BASE * 2**attempt``, so requests that failed together (a
+    thread pool rate-limited at once) do not all come back at the same moment
+    and get limited again. A 429's Retry-After is a floor, spread by up to a
+    quarter on top for the same reason. Never more than ``_RETRY_AFTER_MAX``:
+    a server that asks for longer gets its answer reported instead of a hang.
+    """
+    rand = rand or random.random
+    delay: float = _BACKOFF_BASE * (2 ** attempt) * (0.5 + rand())
     if response.status_code == _RATE_LIMITED:
-        try:
-            asked = float(response.headers.get("retry-after", ""))
-        except (TypeError, ValueError):
-            asked = 0.0  # no header, or a date: fall back to the backoff
-        delay = min(max(delay, asked), _RETRY_AFTER_MAX)
-    return delay
+        asked = _retry_after(response)
+        if asked:
+            delay = max(delay, asked * (1 + 0.25 * rand()))
+    return min(delay, _RETRY_AFTER_MAX)
 
 
 class RetryTransport(httpx.BaseTransport):

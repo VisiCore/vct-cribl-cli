@@ -255,7 +255,10 @@ subscriptions, teams, trust-policies, usage-groups, users
   group filter. `io_summary` carries each group's counts (own, `pack_*`,
   `unlisted_*`: they add up to its unhealthy items) and `healthy` (None: no health
   data, or the group could not be read and has `error`); the count is
-  `summary.groups_health_unknown`. `config_status` lists each group
+  `summary.groups_health_unknown` (a group whose nodes are all disconnected
+  counts). `degraded`/`degraded_reasons` say when part of the report is unknown;
+  leader, license and node-memory read failures are `fetch_error` rows in
+  `errors`, also under `--skip-errors`. `config_status` lists each group
   that has uncommitted changes (conflicted files included), a newest
   commit that is not the version it deploys (`not_deployed`, with
   `commits_not_deployed` when countable: the group's `configVersion` against

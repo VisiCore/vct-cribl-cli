@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import httpx
@@ -9,6 +10,10 @@ import httpx
 from cribl_cli.config.types import CriblConfig
 
 _cached_token: dict | None = None  # {"token": str, "expires_at": float}
+# Commands read many groups or nodes at once from a thread pool. Without the
+# lock every thread that starts before the first token arrives asks for its
+# own: eight sign-ins where one will do.
+_token_lock = threading.Lock()
 
 
 def clear_token_cache() -> None:
@@ -16,18 +21,27 @@ def clear_token_cache() -> None:
     _cached_token = None
 
 
+def _valid(cached: dict | None) -> bool:
+    return bool(cached) and time.time() < cached["expires_at"] - 60
+
+
 def get_access_token(config: CriblConfig) -> str:
     global _cached_token
-    if _cached_token and time.time() < _cached_token["expires_at"] - 60:
-        return _cached_token["token"]
+    cached = _cached_token
+    if _valid(cached):
+        return cached["token"]
 
-    if config.auth_type == "cloud":
-        token, expires_in = _get_cloud_token(config)
-    else:
-        token, expires_in = _get_local_token(config)
-
-    _cached_token = {"token": token, "expires_at": time.time() + expires_in}
-    return token
+    with _token_lock:
+        # Another thread may have signed in while this one waited for the lock.
+        cached = _cached_token
+        if _valid(cached):
+            return cached["token"]
+        if config.auth_type == "cloud":
+            token, expires_in = _get_cloud_token(config)
+        else:
+            token, expires_in = _get_local_token(config)
+        _cached_token = {"token": token, "expires_at": time.time() + expires_in}
+        return token
 
 
 def _get_cloud_token(config: CriblConfig) -> tuple[str, int]:

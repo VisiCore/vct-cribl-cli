@@ -421,16 +421,9 @@ def _build_cpu_mock_client(metrics_data=None):
         return _mock_response({})
 
     def fake_post(url, json=None, **kwargs):
-        """The group's health metric: what each fixture item's status says, for groups with nodes."""
-        assert url == "/api/v1/system/metrics/query", url
-        dim = json["aggs"]["splitBys"][0]
-        listed = (inputs if dim == "input" else outputs)["items"]
-        live = {n["group"] for n in workers_all["items"] if not n.get("disconnected")}
-        return _mock_response({"results": [
-            {"__worker_group": g, dim: f"{i['type']}:{i['id']}",
-             "health": {"Green": 0, "Yellow": 1, "Red": 2}[i["status"]["health"]]}
-            for g in sorted(live) for i in listed if (i.get("status") or {}).get("health")
-        ]})
+        # health cpu reads node metrics with GETs only. This stub was a copy of
+        # the report's and named variables that do not exist here.
+        raise AssertionError(f"health cpu sent an unexpected POST {url}")
 
     client.get = MagicMock(side_effect=fake_get)
     client.post = MagicMock(side_effect=fake_post)
@@ -895,3 +888,127 @@ def test_cpu_full_window_keeps_plain_header(mock_get_client):
     assert result.output.splitlines()[0] == "CPU Report — last 24h | threshold: 80%"
     assert "PARTIAL WINDOW" not in result.output
     assert "No nodes exceeded 80% CPU in the last 24h." in result.output
+
+
+# ---------------------------------------------------------------------------
+# Unknown is never reported as healthy: degraded, and fetch errors in "errors"
+# ---------------------------------------------------------------------------
+
+def _with_failures(client, *fragments):
+    """Make every GET whose URL contains one of *fragments* fail with a 500."""
+    plain = client.get.side_effect
+
+    def get(url, **kwargs):
+        if any(f in url for f in fragments):
+            req = httpx.Request("GET", f"https://cribl.example.com{url}")
+            raise httpx.HTTPStatusError("500 Internal Server Error", request=req,
+                                        response=httpx.Response(500, request=req))
+        return plain(url, **kwargs)
+
+    client.get.side_effect = get
+    return client
+
+
+def _report(client, *args):
+    with patch("cribl_cli.commands.health.get_client", return_value=client):
+        result = CliRunner().invoke(cli, ["health", "report", "--skip-errors", *args], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def test_a_complete_report_is_not_degraded():
+    report = json.loads(_report(_build_mock_client()).stdout)
+    assert report["degraded"] is False and report["degraded_reasons"] == []
+    assert "errors" not in report and report["error_scan_skipped"] is True
+
+
+def test_no_connected_node_is_unknown_not_healthy():
+    """Every node disconnected: the group is checked as unknown and the report says it is degraded."""
+    gone = {"items": [{**_WORKERS_EDGE["items"][0], "disconnected": True}]}
+    report = json.loads(_report(_build_mock_client(workers_edge=gone, workers_all=gone)).stdout)
+
+    assert report["io_summary"]["default"]["healthy"] is None
+    assert report["summary"]["groups_health_unknown"] == 1
+    assert report["summary"]["unhealthy_sources"] == 0  # zero, but known to be unknown:
+    assert report["degraded"] is True
+    assert any("No node is connected" in r for r in report["degraded_reasons"])
+    assert any("unknown for 1 group(s): default" in r for r in report["degraded_reasons"])
+
+
+def test_no_connected_node_text_report_says_degraded():
+    gone = {"items": [{**_WORKERS_EDGE["items"][0], "disconnected": True}]}
+    out = _report(_build_mock_client(workers_edge=gone, workers_all=gone), "--text").stdout
+    assert "DEGRADED: parts of this report are unknown, not healthy:" in out
+    assert "All sources and destinations are healthy" not in out
+
+
+def test_a_group_with_no_nodes_at_all_stays_inactive_and_does_not_degrade():
+    groups = {"items": [*_GROUPS["items"], {"id": "idle_fleet", "type": "edge"}]}
+    report = json.loads(_report(_build_mock_client(groups=groups)).stdout)
+    assert "idle_fleet" not in report["io_summary"]
+    assert report["summary"]["inactive_groups"] == 1
+    assert report["degraded"] is False
+
+
+def test_leader_and_license_failures_are_reported_not_hidden():
+    client = _with_failures(_build_mock_client(), "/api/v1/system/info", "system/licenses")
+    report = json.loads(_report(client).stdout)
+
+    channels = {e["channel"]: e for e in report["errors"]}
+    assert set(channels) == {"system/info", "system/licenses"}
+    assert all(e["level"] == "fetch_error" for e in report["errors"])
+    assert "leader info could not be read" in channels["system/info"]["message"]
+    assert "license could not be read" in channels["system/licenses"]["message"]
+    assert report["leader"] == {} and report["license"] == {}
+    assert report["degraded"] is True
+    assert any("Could not read: system/info, system/licenses" in r for r in report["degraded_reasons"])
+
+
+def test_a_node_whose_memory_cannot_be_read_is_reported():
+    no_free = {"items": [{**_WORKERS_EDGE["items"][0],
+                          "info": {k: v for k, v in _WORKERS_EDGE["items"][0]["info"].items() if k != "freemem"}}]}
+    client = _with_failures(_build_mock_client(workers_edge=no_free, workers_all=no_free), "/system/metrics")
+    report = json.loads(_report(client).stdout)
+
+    [row] = [e for e in report["errors"] if e["channel"] == "memory"]
+    assert row["node"] == "node1.example.com" and row["group"] == "default"
+    assert "memory could not be read" in row["message"]
+    assert report["nodes"][0]["mem_pct"] is None
+    assert any("1 node(s) memory" in r for r in report["degraded_reasons"])
+
+
+def test_fetch_errors_come_before_log_errors_when_logs_are_scanned():
+    client = _with_failures(_build_mock_client(log_search=_LOG_SEARCH), "/api/v1/system/info")
+    with patch("cribl_cli.commands.health.get_client", return_value=client):
+        result = CliRunner().invoke(cli, ["health", "report"], catch_exceptions=False)
+    report = json.loads(result.stdout)
+    assert report["errors"][0]["channel"] == "system/info"
+    assert any(e["level"] == "error" for e in report["errors"][1:])
+    assert "error_scan_skipped" not in report
+
+
+def test_get_group_types_warns_when_it_cannot_filter(capsys):
+    from cribl_cli.api.endpoints.workers import get_group_types
+    client = MagicMock()
+    client.get.side_effect = httpx.ConnectError("refused")
+    assert get_group_types(client) == {}
+    assert "group types could not be read (refused)" in capsys.readouterr().err
+
+
+def test_a_node_without_a_metrics_endpoint_is_not_a_failed_read():
+    """Search workers answer 404 for /system/metrics: memory is unknown, the report is not degraded."""
+    no_free = {"items": [{**_WORKERS_EDGE["items"][0],
+                          "info": {k: v for k, v in _WORKERS_EDGE["items"][0]["info"].items() if k != "freemem"}}]}
+    client = _build_mock_client(workers_edge=no_free, workers_all=no_free)
+    plain = client.get.side_effect
+
+    def get(url, **kwargs):
+        if "/system/metrics" in url:
+            req = httpx.Request("GET", f"https://cribl.example.com{url}")
+            raise httpx.HTTPStatusError("404 Not Found", request=req, response=httpx.Response(404, request=req))
+        return plain(url, **kwargs)
+
+    client.get.side_effect = get
+    report = json.loads(_report(client).stdout)
+    assert report["nodes"][0]["mem_pct"] is None
+    assert "errors" not in report and report["degraded"] is False

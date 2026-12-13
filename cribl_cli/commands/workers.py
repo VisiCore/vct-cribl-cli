@@ -205,7 +205,7 @@ def workers_add(group, token, cribl_version, port, container_name, show_only, im
         # Wait for it to connect
         import time
         click.echo("Waiting for worker to connect...", err=True)
-        for attempt in range(6):
+        for _attempt in range(6):
             time.sleep(5)
             resp = client.get("/api/v1/master/workers")
             resp.raise_for_status()
@@ -310,7 +310,7 @@ def workers_rm(container_name, yes):
         click.echo(format_output({"status": "removed", "container": container_name}))
     except FileNotFoundError:
         click.echo("Error: Docker is not installed or not in PATH.", err=True)
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     except SystemExit:
         raise
     except Exception as e:

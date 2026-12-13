@@ -5,9 +5,11 @@ import json
 
 import click
 
+from cribl_cli.config import loader
 from cribl_cli.config.loader import load_rc, save_rc
+from cribl_cli.config.types import CriblRc, ProfileConfig
 from cribl_cli.output.formatter import format_output
-from cribl_cli.config.types import ProfileConfig
+from cribl_cli.utils.confirm import dry_run_active
 
 
 def _fail(exc: Exception):
@@ -27,11 +29,44 @@ def _load_rc():
         _fail(exc)
 
 
-def _save_rc(rc) -> None:
+def _save_rc(rc: CriblRc, changed: str) -> bool:
+    """Save *rc*, or under the global --dry-run show what would be saved.
+
+    Returns False when nothing was written (dry run). The profile named
+    *changed* is shown with its secrets masked, as ``config show`` does.
+    """
+    if dry_run_active():
+        info = {
+            "dry_run": True,
+            "would_write": str(loader.RC_PATH),
+            "activeProfile": rc.active_profile,
+            "profile": _masked(changed, rc.profiles[changed]),
+        }
+        click.echo(json.dumps(info, indent=2), err=True)
+        return False
     try:
         save_rc(rc)
     except OSError as exc:
         _fail(exc)
+    return True
+
+
+def _masked(name: str, p: ProfileConfig) -> dict:
+    """A profile as it may be shown: the secret parts masked."""
+    display = {
+        "profile": name,
+        "baseUrl": p.base_url,
+        "authType": p.auth_type,
+    }
+    if p.client_id:
+        display["clientId"] = p.client_id[:4] + "****"
+    if p.client_secret:
+        display["clientSecret"] = "****"
+    if p.username:
+        display["username"] = p.username
+    if p.password:
+        display["password"] = "****"
+    return display
 
 
 @click.group("config", help="Manage CLI configuration profiles.")
@@ -39,7 +74,11 @@ def config_group():
     pass
 
 
-@config_group.command("set", help="Save a profile to ~/.criblrc (the first one saved becomes active).")
+@config_group.command(
+    "set",
+    help="Save a profile to ~/.criblrc (the first one saved becomes active). "
+         "Under the global --dry-run the profile is shown (secrets masked) and nothing is written.",
+)
 @click.option("-p", "--profile", default="default", help="Profile name.")
 @click.option("--base-url", required=True, help="Cribl base URL.")
 @click.option("--auth-type", type=click.Choice(["cloud", "local"]), default="cloud",
@@ -61,8 +100,8 @@ def config_set(profile, base_url, auth_type, client_id, client_secret, username,
     )
     if is_new or len(rc.profiles) == 1:
         rc.active_profile = profile
-    _save_rc(rc)
-    click.echo(format_output({"status": "ok", "profile": profile}))
+    if _save_rc(rc, profile):
+        click.echo(format_output({"status": "ok", "profile": profile}))
 
 
 @config_group.command("show", help="Show profile configuration.")
@@ -74,23 +113,12 @@ def config_show(profile):
     if not p:
         click.echo(json.dumps({"error": f"Profile '{name}' not found"}, indent=2), err=True)
         raise SystemExit(1)
-    display = {
-        "profile": name,
-        "baseUrl": p.base_url,
-        "authType": p.auth_type,
-    }
-    if p.client_id:
-        display["clientId"] = p.client_id[:4] + "****"
-    if p.client_secret:
-        display["clientSecret"] = "****"
-    if p.username:
-        display["username"] = p.username
-    if p.password:
-        display["password"] = "****"
-    click.echo(format_output(display))
+    click.echo(format_output(_masked(name, p)))
 
 
-@config_group.command("use", help="Switch active profile.")
+@config_group.command(
+    "use", help="Switch active profile. Under the global --dry-run nothing is written."
+)
 @click.argument("profile")
 def config_use(profile):
     rc = _load_rc()
@@ -98,5 +126,5 @@ def config_use(profile):
         click.echo(json.dumps({"error": f"Profile '{profile}' not found"}, indent=2), err=True)
         raise SystemExit(1)
     rc.active_profile = profile
-    _save_rc(rc)
-    click.echo(format_output({"status": "ok", "activeProfile": profile}))
+    if _save_rc(rc, profile):
+        click.echo(format_output({"status": "ok", "activeProfile": profile}))

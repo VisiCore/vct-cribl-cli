@@ -39,7 +39,7 @@ from urllib.parse import quote
 import httpx
 
 from cribl_cli.api.endpoints.metrics import build_metrics_query, query_metrics
-from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.concurrency import GROUP_WORKERS, map_concurrent
 from cribl_cli.utils.errors import DryRunAbort
 
 # How far back the health metric is read. The leader stores it per minute and
@@ -629,7 +629,7 @@ def check_groups(
             return list_config(client, task[1], task[2])
         return list_saved_collectors(client, task[1])
 
-    for task, result, err in map_concurrent(read, tasks):
+    for task, result, err in map_concurrent(read, tasks, GROUP_WORKERS, retry_transient=True):
         if task[0] == "config":
             if err is not None:
                 errors.setdefault(task[1], err)
@@ -687,7 +687,9 @@ def check_groups(
         or any("." in cid for cid, lvl in collector_rows[g].items() if lvl)
     )]
     packs_unlisted: set[str] = set()  # groups whose pack list could not be read
-    for g, result, err in map_concurrent(lambda g: list_pack_ids(client, g), need_packs):
+    for g, result, err in map_concurrent(
+        lambda g: list_pack_ids(client, g), need_packs, GROUP_WORKERS, retry_transient=True
+    ):
         if err is not None:
             if isinstance(err, DryRunAbort):
                 raise err
@@ -793,19 +795,26 @@ def check_groups(
     # pair of requests per pack, a single hung node would otherwise cost a
     # timeout for every pack. What was already under way finishes; the rest
     # of that node's requests are answered here, at once.
-    silent: set[str] = set()
+    #
+    # A timeout on one pack's status says only that packs are slow on that
+    # node: its other packs are not asked, but its own status still is, so a
+    # node that answers for itself is never reported unreachable because of a
+    # pack. (Deciding that from whichever request happened to time out first
+    # made the same deployment read differently from run to run.)
+    silent: set[str] = set()        # the node's own status did not answer: ask it nothing more
+    silent_packs: set[str] = set()  # a pack's status did not answer: ask it about no more packs
 
     def ask(task: tuple):
         _g, node, kind, pack = task
         node_id = str(node.get("id"))
-        if node_id in silent:
+        if node_id in silent or (pack is not None and node_id in silent_packs):
             raise _NodeNotAsked(node_id)
         try:
             if pack is not None:
                 return node_pack_status(client, node["id"], pack, kind)
             return node_status(client, node["id"], kind)
         except httpx.TransportError:  # timeouts and failed connections, not an HTTP answer
-            silent.add(node_id)
+            (silent if pack is None else silent_packs).add(node_id)
             raise
 
     unreachable: dict[str, set[str]] = {g: set() for g in groups}
@@ -918,7 +927,9 @@ def check_groups(
             any(lvl for lvl in collector_rows[g].values()) or not metric_ok[g]
         )]
         runs: dict[str, list[dict] | None] = {}
-        for g, result, err in map_concurrent(lambda g: list_job_runs(client, g), wanted):
+        for g, result, err in map_concurrent(
+            lambda g: list_job_runs(client, g), wanted, GROUP_WORKERS, retry_transient=True
+        ):
             runs[g] = result if err is None else None
         for g in wanted:
             collector_results[g] = _collector_rows(g, collector_rows[g], runs[g], packs.get(g, []), metric_ok[g])
@@ -934,7 +945,7 @@ def check_groups(
             collector_results[g] = [row for row in collector_results[g] if _still_scheduled(row, saved)]
         lookups = [(g, row) for g in wanted for row in collector_results[g] if row.get("job_id")]
         lookups = lookups[:COLLECTOR_DETAIL_MAX]
-        for (g, row), result, err in map_concurrent(
+        for (_g, row), result, err in map_concurrent(
             lambda t: job_task_errors(client, t[0], t[1]["job_id"]), lookups
         ):
             if err is None and result:
