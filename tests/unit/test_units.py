@@ -40,3 +40,14 @@ def test_commands_share_the_helper():
     assert health._format_bytes is format_bytes
     assert workers._format_bytes is format_bytes
     assert ingest._format_bytes(1024 ** 3) == "1.0 GiB"
+
+
+def test_a_value_that_rounds_up_to_1024_moves_to_the_next_unit():
+    """Found by the format_bytes property test: 1048575 B is 1023.999 KiB,
+    which printed as "1024.00 KiB"."""
+    from cribl_cli.utils.units import format_bytes
+    assert format_bytes(1024 * 1024 - 1) == "1.00 MiB"
+    assert format_bytes(1048064, 0) == "1 MiB"
+    assert format_bytes(1024**3 - 1) == "1.00 GiB"
+    assert format_bytes(-(1024 * 1024 - 1)) == "-1.00 MiB"
+    assert format_bytes(1023) == "1023 B"
