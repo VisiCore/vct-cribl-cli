@@ -48,3 +48,8 @@ dashboards/data_quality.json
 # Distribution
 *.whl
 *.tar.gz
+
+# Test caches
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
