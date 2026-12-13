@@ -1,9 +1,12 @@
 """Worker group management endpoints."""
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import httpx
+
+from cribl_cli.utils.errors import DryRunAbort
 
 
 def get_group_types(client: httpx.Client) -> dict[str, str]:
@@ -12,13 +15,20 @@ def get_group_types(client: httpx.Client) -> dict[str, str]:
     Types are ``stream``, ``edge``, ``search`` or ``outpost``. Returns an empty
     dict if the groups endpoint is unavailable; callers treat that as "don't
     filter" so a transient failure degrades to an unfiltered list rather than
-    silently reporting zero nodes.
+    reporting zero nodes. That is said on stderr, since the list it gives is
+    then wider than what was asked for.
     """
     try:
         resp = client.get("/api/v1/master/groups")
         resp.raise_for_status()
         items = resp.json().get("items", [])
-    except Exception:
+    except DryRunAbort:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- degrade to "don't filter", and say so
+        reason = str(exc)[:160] or type(exc).__name__
+        sys.stderr.write(
+            f"Warning: group types could not be read ({reason}); nodes are not filtered by product type.\n"
+        )
         return {}
     return {g["id"]: g.get("type", "stream") for g in items if g.get("id")}
 

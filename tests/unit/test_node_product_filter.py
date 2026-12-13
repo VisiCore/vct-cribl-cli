@@ -138,7 +138,8 @@ def test_falls_back_to_unfiltered_when_groups_unavailable(mock_get_client):
     result = CliRunner().invoke(cli, ["workers", "nodes"], catch_exceptions=False)
 
     assert result.exit_code == 0
-    assert len(json.loads(result.output)) == 4
+    assert len(json.loads(result.stdout)) == 4
+    assert "group types could not be read" in result.stderr  # the wider list is said, not silent
 
 
 @patch("cribl_cli.commands.workers.get_client")
