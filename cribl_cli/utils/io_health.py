@@ -795,19 +795,26 @@ def check_groups(
     # pair of requests per pack, a single hung node would otherwise cost a
     # timeout for every pack. What was already under way finishes; the rest
     # of that node's requests are answered here, at once.
-    silent: set[str] = set()
+    #
+    # A timeout on one pack's status says only that packs are slow on that
+    # node: its other packs are not asked, but its own status still is, so a
+    # node that answers for itself is never reported unreachable because of a
+    # pack. (Deciding that from whichever request happened to time out first
+    # made the same deployment read differently from run to run.)
+    silent: set[str] = set()        # the node's own status did not answer: ask it nothing more
+    silent_packs: set[str] = set()  # a pack's status did not answer: ask it about no more packs
 
     def ask(task: tuple):
         _g, node, kind, pack = task
         node_id = str(node.get("id"))
-        if node_id in silent:
+        if node_id in silent or (pack is not None and node_id in silent_packs):
             raise _NodeNotAsked(node_id)
         try:
             if pack is not None:
                 return node_pack_status(client, node["id"], pack, kind)
             return node_status(client, node["id"], kind)
         except httpx.TransportError:  # timeouts and failed connections, not an HTTP answer
-            silent.add(node_id)
+            (silent if pack is None else silent_packs).add(node_id)
             raise
 
     unreachable: dict[str, set[str]] = {g: set() for g in groups}
