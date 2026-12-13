@@ -12,7 +12,7 @@ def parse_port(value: str, label: str = "port") -> int:
     try:
         port = int(value)
     except ValueError:
-        raise ValueError(f"Invalid {label}: {value!r} is not a number")
+        raise ValueError(f"Invalid {label}: {value!r} is not a number") from None
     if port < 1 or port > 65535:
         raise ValueError(f"Invalid {label}: {port} must be between 1 and 65535")
     return port
@@ -48,7 +48,7 @@ def parse_json(value: str, label: str = "JSON") -> Any:
         return json_mod.loads(text)
     except json_mod.JSONDecodeError as e:
         where = f" (from {source})" if source else ""
-        raise ValueError(f"Invalid {label}{where}: {e}")
+        raise ValueError(f"Invalid {label}{where}: {e}") from e
 
 
 # Server-computed fields that must not be sent back on an update.

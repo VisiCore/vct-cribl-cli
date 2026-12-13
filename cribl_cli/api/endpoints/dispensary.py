@@ -10,8 +10,6 @@ a fallback when a pack omits a version.
 """
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 
 DISPENSARY_BASE = "https://packs.cribl.io"

@@ -204,7 +204,7 @@ def finops_summary(as_text, as_json, use_table):
         lines.append(f"  Stream (0.32/GB):    {cred['stream_credits']:>10,.0f} credits")
         lines.append(f"  Edge   (0.26/GB):    {cred['edge_credits']:>10,.0f} credits")
         lines.append(f"  Total Ingest:        {cred['total_ingest_credits']:>10,.0f} credits")
-        lines.append(f"  (excludes infrastructure, Search compute, Lake storage)")
+        lines.append("  (excludes infrastructure, Search compute, Lake storage)")
 
         lines.append("")
         lines.append("--- Monthly Breakdown " + "-" * 43)

@@ -934,7 +934,7 @@ def check_groups(
             collector_results[g] = [row for row in collector_results[g] if _still_scheduled(row, saved)]
         lookups = [(g, row) for g in wanted for row in collector_results[g] if row.get("job_id")]
         lookups = lookups[:COLLECTOR_DETAIL_MAX]
-        for (g, row), result, err in map_concurrent(
+        for (_g, row), result, err in map_concurrent(
             lambda t: job_task_errors(client, t[0], t[1]["job_id"]), lookups
         ):
             if err is None and result:

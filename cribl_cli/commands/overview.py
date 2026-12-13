@@ -158,8 +158,6 @@ def overview_summary(as_text, as_json):
             gid = g.get("id", "?")
             gtype = g.get("type", "stream")
             desc = g.get("description", "")
-            is_fleet = g.get("isFleet", False)
-            is_search = g.get("isSearch", False)
 
             # Count nodes in this group
             group_nodes = [n for n in nodes if n["group"] == gid]
@@ -249,7 +247,7 @@ def overview_summary(as_text, as_json):
             return
 
         # Text output
-        click.echo(f"Cribl Environment Summary")
+        click.echo("Cribl Environment Summary")
         click.echo(f"{'=' * 70}")
         if partial_groups:
             click.echo(f"PARTIAL: could not fetch sources/destinations for {', '.join(partial_groups)}")
