@@ -421,16 +421,9 @@ def _build_cpu_mock_client(metrics_data=None):
         return _mock_response({})
 
     def fake_post(url, json=None, **kwargs):
-        """The group's health metric: what each fixture item's status says, for groups with nodes."""
-        assert url == "/api/v1/system/metrics/query", url
-        dim = json["aggs"]["splitBys"][0]
-        listed = (inputs if dim == "input" else outputs)["items"]
-        live = {n["group"] for n in workers_all["items"] if not n.get("disconnected")}
-        return _mock_response({"results": [
-            {"__worker_group": g, dim: f"{i['type']}:{i['id']}",
-             "health": {"Green": 0, "Yellow": 1, "Red": 2}[i["status"]["health"]]}
-            for g in sorted(live) for i in listed if (i.get("status") or {}).get("health")
-        ]})
+        # health cpu reads node metrics with GETs only. This stub was a copy of
+        # the report's and named variables that do not exist here.
+        raise AssertionError(f"health cpu sent an unexpected POST {url}")
 
     client.get = MagicMock(side_effect=fake_get)
     client.post = MagicMock(side_effect=fake_post)
