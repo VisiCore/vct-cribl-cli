@@ -6,7 +6,7 @@ import click
 from cribl_cli.api.client import get_client
 from cribl_cli.api.endpoints.workers import list_all_nodes
 from cribl_cli.output.formatter import format_output, json_default_options
-from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.concurrency import GROUP_WORKERS, map_concurrent
 from cribl_cli.utils.errors import DryRunAbort, handle_error
 from cribl_cli.utils.io_health import fetch_metric_health, match_levels
 
@@ -143,7 +143,7 @@ def overview_summary(as_text, as_json):
         for task, items, err in map_concurrent(read, [
             (g.get("id", "?"), kind) for g in groups if g.get("type", "stream") not in ("search", "outpost")
             for kind in ("inputs", "outputs")
-        ]):
+        ], max_workers=GROUP_WORKERS, retry_transient=True):
             if err is None:
                 listed[task] = items
             else:

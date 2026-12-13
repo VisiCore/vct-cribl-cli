@@ -39,7 +39,7 @@ from urllib.parse import quote
 import httpx
 
 from cribl_cli.api.endpoints.metrics import build_metrics_query, query_metrics
-from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.concurrency import GROUP_WORKERS, map_concurrent
 from cribl_cli.utils.errors import DryRunAbort
 
 # How far back the health metric is read. The leader stores it per minute and
@@ -629,7 +629,7 @@ def check_groups(
             return list_config(client, task[1], task[2])
         return list_saved_collectors(client, task[1])
 
-    for task, result, err in map_concurrent(read, tasks):
+    for task, result, err in map_concurrent(read, tasks, GROUP_WORKERS, retry_transient=True):
         if task[0] == "config":
             if err is not None:
                 errors.setdefault(task[1], err)
@@ -687,7 +687,9 @@ def check_groups(
         or any("." in cid for cid, lvl in collector_rows[g].items() if lvl)
     )]
     packs_unlisted: set[str] = set()  # groups whose pack list could not be read
-    for g, result, err in map_concurrent(lambda g: list_pack_ids(client, g), need_packs):
+    for g, result, err in map_concurrent(
+        lambda g: list_pack_ids(client, g), need_packs, GROUP_WORKERS, retry_transient=True
+    ):
         if err is not None:
             if isinstance(err, DryRunAbort):
                 raise err
@@ -918,7 +920,9 @@ def check_groups(
             any(lvl for lvl in collector_rows[g].values()) or not metric_ok[g]
         )]
         runs: dict[str, list[dict] | None] = {}
-        for g, result, err in map_concurrent(lambda g: list_job_runs(client, g), wanted):
+        for g, result, err in map_concurrent(
+            lambda g: list_job_runs(client, g), wanted, GROUP_WORKERS, retry_transient=True
+        ):
             runs[g] = result if err is None else None
         for g in wanted:
             collector_results[g] = _collector_rows(g, collector_rows[g], runs[g], packs.get(g, []), metric_ok[g])

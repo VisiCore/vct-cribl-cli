@@ -21,7 +21,7 @@ from cribl_cli.api.endpoints.system import get_system_info
 from cribl_cli.api.endpoints.version import get_version_info, get_version_status
 from cribl_cli.api.endpoints.workers import list_all_nodes, list_worker_groups
 from cribl_cli.output.formatter import format_output, json_default_options
-from cribl_cli.utils.concurrency import map_concurrent
+from cribl_cli.utils.concurrency import GROUP_WORKERS, map_concurrent, retry_once
 from cribl_cli.utils.errors import DryRunAbort, handle_error
 from cribl_cli.utils.io_health import METRIC_WINDOW_S, NODE_DETAIL_MAX, check_groups
 from cribl_cli.utils.units import format_bytes as _format_bytes
@@ -890,7 +890,7 @@ def _fetch_config_status(client, groups, nodes) -> list[dict]:
         gid = g["id"]
         out: dict = {"errors": []}
         try:
-            out["status"] = _unwrap_status(get_version_status(client, gid))
+            out["status"] = _unwrap_status(retry_once(lambda: get_version_status(client, gid)))
         except DryRunAbort:
             raise
         except Exception as exc:  # noqa: BLE001 -- reported per group below
@@ -898,7 +898,7 @@ def _fetch_config_status(client, groups, nodes) -> list[dict]:
         if not deploys(g):
             return out
         try:
-            log = get_version_info(client, gid)
+            log = retry_once(lambda: get_version_info(client, gid))
             commits = log.get("items", []) if isinstance(log, dict) else []
             out["commits"] = [c for c in commits or [] if isinstance(c, dict) and c.get("hash")]
         except DryRunAbort:
@@ -908,7 +908,7 @@ def _fetch_config_status(client, groups, nodes) -> list[dict]:
         return out
 
     results = []
-    for g, answer, err in map_concurrent(read, checked):
+    for g, answer, err in map_concurrent(read, checked, GROUP_WORKERS):
         if err is not None:
             if isinstance(err, DryRunAbort):
                 raise err

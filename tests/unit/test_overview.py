@@ -78,3 +78,26 @@ def test_summary_text_flags_partial_totals():
     result = _run(_client(fail_for="alpha"), "--text")  # JSON is the default
     assert "PARTIAL: could not fetch sources/destinations for alpha" in result.stdout
     assert "(could not fetch sources: timed out)" in result.stdout
+
+
+def test_summary_retries_a_transient_failure_once_before_calling_it_partial():
+    """A 500 or a timeout on one group's list is tried again; only a second
+    failure marks the group partial."""
+    client = _client()
+    plain = client.get.side_effect
+    failed_once: set[str] = set()
+    req = httpx.Request("GET", "https://cribl.example.com/x")
+
+    def flaky(url, **kwargs):
+        if url.endswith("/system/inputs") and url not in failed_once:
+            failed_once.add(url)
+            if "alpha" in url:
+                raise httpx.HTTPStatusError("500", request=req, response=httpx.Response(500, request=req))
+            raise httpx.ReadTimeout("The read operation timed out")
+        return plain(url, **kwargs)
+
+    client.get.side_effect = flaky
+    data = json.loads(_run(client, "--json").stdout)
+    assert data["partial"] is False
+    assert data["total_sources"] == 2
+    assert len(failed_once) == 2
